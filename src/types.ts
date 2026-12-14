@@ -164,3 +164,122 @@ export interface CscSignaturesSignHashResponse {
     signatures: string[];
     responseID?: string;
 }
+
+export interface CscSignaturesSignHashAsyncResponse {
+    /** Asynchronous operation identifier to poll via `signaturesSignPolling({ requestID: responseID })` */
+    responseID: string;
+}
+
+export interface CscAuthLoginRequest {
+    /** HTTP Basic Auth username (for non-OAuth2 RSSPs) */
+    username?: string;
+    /** HTTP Basic Auth password (for non-OAuth2 RSSPs) */
+    password?: string;
+    /** Refresh token to obtain a new access_token (alternative to username/password) */
+    refresh_token?: string;
+    rememberMe?: boolean;
+    clientData?: string;
+}
+
+export interface CscAuthLoginResponse {
+    access_token: string;
+    expires_in?: number;
+    refresh_token?: string;
+}
+
+export interface CscAuthRevokeRequest {
+    token: string;
+    token_type_hint?: 'access_token' | 'refresh_token';
+    clientData?: string;
+}
+
+export interface CscCredentialsExtendTransactionRequest {
+    credentialID: string;
+    /** Base64-encoded hashes bound to the extended transaction (mandatory for SCAL2, optional for SCAL1 per §11.9) */
+    hashes?: string[];
+    hashAlgorithmOID?: string;
+    SAD: string;
+    clientData?: string;
+}
+
+export interface CscCredentialsExtendTransactionResponse {
+    SAD: string;
+    expiresIn?: number;
+}
+
+export interface CscSignaturesTimestampRequest {
+    /** Base64-encoded hash to timestamp (RFC 3161 MessageImprint) */
+    hash: string;
+    /** Hash algorithm OID (CSC v2 `hashAlgo` per §11.13) */
+    hashAlgo: string;
+    /** Optional hex-encoded random nonce per CSC v2 §11.13 */
+    nonce?: string;
+    clientData?: string;
+}
+
+export interface CscSignaturesTimestampResponse {
+    /** Base64-encoded DER RFC 3161 TimeStampToken */
+    timestamp: string;
+}
+
+export interface CscSignDocDocument {
+    /** Base64-encoded document bytes */
+    document: string;
+    signature_format: 'C' | 'X' | 'P' | 'J';
+    conformance_level?: 'Ades-B-B' | 'Ades-B-T' | 'Ades-B-LT' | 'Ades-B-LTA' | (string & {});
+    signed_envelope_property?: 'Enveloped' | 'Enveloping' | 'Detached' | 'Attached' | (string & {});
+    signAlgo: string;
+    signAlgoParams?: string;
+    signed_props?: Record<string, unknown>;
+}
+
+export interface CscSignDocDocumentDigest {
+    hashes: string[];
+    hashAlgorithmOID: string;
+    signature_format: 'C' | 'X' | 'P' | 'J';
+    conformance_level?: string;
+    signAlgo: string;
+    signAlgoParams?: string;
+}
+
+export interface CscSignaturesSignDocRequest {
+    /** Credential ID (at least one of `credentialID` or `signatureQualifier` SHALL be present per §11.11) */
+    credentialID?: string;
+    /** Signature qualifier URI (e.g. `eu_eidas_qes`) when `credentialID` is omitted (§11.11) */
+    signatureQualifier?: string;
+    SAD?: string;
+    documents?: CscSignDocDocument[];
+    documentDigests?: CscSignDocDocumentDigest[];
+    operationMode?: 'S' | 'A';
+    validity_period?: number;
+    response_uri?: string;
+    returnValidationInfo?: boolean;
+    clientData?: string;
+}
+
+export interface CscSignaturesSignDocResponse {
+    DocumentWithSignature?: string[];
+    SignatureObject?: string[];
+    validationInfo?: {
+        crl?: string[];
+        ocsp?: string[];
+        certificates?: string[];
+    };
+    responseID?: string;
+}
+
+export interface CscSignaturesSignPollingRequest {
+    /** Normative CSC v2 §11.12 request identifier (the `responseID` returned by async `signHash`/`signDoc`) */
+    requestID: string;
+    /** Optional userID when required by the RSSP (§11.12) */
+    userID?: string;
+    clientData?: string;
+}
+
+export interface CscSignaturesSignPollingResponse {
+    signatures?: string[];
+    DocumentWithSignature?: string[];
+    SignatureObject?: string[];
+    /** True when the RSSP returned HTTP 202 (operation still in progress) */
+    pending?: boolean;
+}

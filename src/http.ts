@@ -94,11 +94,15 @@ export class CscHttpTransport {
         this.fetchFn = options.fetchFn ?? fetch;
     }
 
-    async postJson<TResponse>(
+    async postJsonWithStatus<TResponse>(
         endpoint: string,
         body: unknown,
-        options?: { requireAuth?: boolean; allowEmptyBody?: boolean },
-    ): Promise<TResponse> {
+        options?: {
+            requireAuth?: boolean;
+            allowEmptyBody?: boolean;
+            authorizationHeader?: string;
+        },
+    ): Promise<{ status: number; data: TResponse }> {
         const url = `${this.baseUrl}/${endpoint.replace(/^\/+/, '')}`;
         const headers: Record<string, string> = {
             'Content-Type': 'application/json',
@@ -106,7 +110,19 @@ export class CscHttpTransport {
             ...this.extraHeaders,
         };
 
-        if (this.accessToken !== undefined) {
+        if (options?.authorizationHeader !== undefined) {
+            if (!/^[\x20-\x7e]+$/.test(options.authorizationHeader)) {
+                throw new CscError('Invalid Authorization header characters', {
+                    code: 'CSC_CONFIGURATION_ERROR',
+                });
+            }
+            for (const key of Object.keys(headers)) {
+                if (key.toLowerCase() === 'authorization') {
+                    delete headers[key];
+                }
+            }
+            headers['Authorization'] = options.authorizationHeader;
+        } else if (this.accessToken !== undefined) {
             const token =
                 typeof this.accessToken === 'function' ? await this.accessToken() : this.accessToken;
             // RFC 6750: reject empty or control/non-printable characters before touching Headers (prevents token leak & CRLF injection)
@@ -193,7 +209,7 @@ export class CscHttpTransport {
 
         if (text.length === 0) {
             if (options?.allowEmptyBody) {
-                return undefined as TResponse;
+                return { status: response.status, data: undefined as TResponse };
             }
             throw new CscError(`CSC endpoint "${endpoint}" returned an empty response body`, {
                 code: 'CSC_INVALID_RESPONSE',
@@ -201,7 +217,20 @@ export class CscHttpTransport {
             });
         }
 
-        return json as TResponse;
+        return { status: response.status, data: json as TResponse };
+    }
+
+    async postJson<TResponse>(
+        endpoint: string,
+        body: unknown,
+        options?: {
+            requireAuth?: boolean;
+            allowEmptyBody?: boolean;
+            authorizationHeader?: string;
+        },
+    ): Promise<TResponse> {
+        const { data } = await this.postJsonWithStatus<TResponse>(endpoint, body, options);
+        return data;
     }
 }
 

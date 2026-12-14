@@ -1,4 +1,4 @@
-# Copilot Instructions (`eidas-csc` / `node-csc`)
+# Copilot Instructions (`eidas-csc`)
 
 Follow all engineering, code quality, and review workflow rules defined in [`AGENTS.md`](../AGENTS.md).
 

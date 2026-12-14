@@ -1,16 +1,19 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
     finalizeSignature,
     PadesError,
     prepareSignature,
+    verifyTimestampToken,
     type CmsHashAlgorithmName,
     type FinalizeSignatureOptions,
+    type HashAlgorithmName,
     type PrepareSignatureOptions,
     type PrepareSignatureResult,
     type PreparedSignatureState,
     type SignatureAlgorithm,
     type Signer,
     type SignInput,
+    type TsaClient,
 } from 'node-pades';
 import {
     buildCscHashParams,
@@ -29,6 +32,8 @@ import type {
     CscCredentialsInfoResponse,
     CscSignaturesSignHashRequest,
     CscSignaturesSignHashResponse,
+    CscSignaturesTimestampRequest,
+    CscSignaturesTimestampResponse,
 } from './types.js';
 
 export {
@@ -289,6 +294,11 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 clientData: options.clientData,
             });
 
+            if (!signRes.signatures || signRes.signatures.length < 1) {
+                throw new CscError('CSC /signatures/signHash did not return signatures', {
+                    code: 'CSC_INVALID_RESPONSE',
+                });
+            }
             return decodeStrictBase64(signRes.signatures[0]!, 'CSC /signatures/signHash signature');
         },
     };
@@ -532,6 +542,11 @@ export async function finalizeCscBatch(
             signAlgoParams: state.signAlgoParams,
             clientData: options.clientData,
         });
+        if (!signRes.signatures || signRes.signatures.length !== state.items.length) {
+            throw new CscError('CSC /signatures/signHash did not return expected signatures', {
+                code: 'CSC_INVALID_RESPONSE',
+            });
+        }
         rawSignaturesBase64 = signRes.signatures;
     }
 
@@ -591,4 +606,61 @@ export async function finalizeCscBatch(
     }
 
     return signedPdfs as Buffer[];
+}
+
+export interface CreateCscTsaClientOptions {
+    /** CSC API v2 client instance supporting `signaturesTimestamp()` */
+    client: {
+        signaturesTimestamp(req: CscSignaturesTimestampRequest): Promise<CscSignaturesTimestampResponse>;
+    };
+    /** Include a random positive 64-bit hex nonce per CSC v2 §11.13 (default: true) */
+    includeNonce?: boolean;
+    /** Verify returned RFC 3161 TimeStampToken (imprint, algorithm, nonce, TSA EKU) via `node-pades` (default: true) */
+    verifyToken?: boolean;
+    /** Optional CSC `clientData` forwarded to `/signatures/timestamp` */
+    clientData?: string;
+}
+
+/**
+ * Adapts a CSC API v2 `/signatures/timestamp` endpoint (§11.13) into a `node-pades` `TsaClient`
+ * for PAdES B-T / B-LT / B-LTA signing and `addDocTimestamp` / `extendLta`.
+ */
+export function createCscTsaClient(options: CreateCscTsaClientOptions): TsaClient {
+    const includeNonce = options.includeNonce ?? true;
+    const verifyToken = options.verifyToken ?? true;
+    return {
+        async getTimestampToken(digest: Buffer, hashAlgorithm: HashAlgorithmName): Promise<Buffer> {
+            const hashAlgo = hashAlgorithmToOid(hashAlgorithm);
+            let nonceHex: string | undefined;
+            let expectedNonce: bigint | undefined;
+            if (includeNonce) {
+                // CSC v2 §11.13: nonce SHALL be hex-encoded; clear MSB so ASN.1 INTEGER is always positive
+                const nonceBytes = randomBytes(8);
+                nonceBytes[0] = nonceBytes[0]! & 0x7f;
+                nonceHex = nonceBytes.toString('hex');
+                expectedNonce = BigInt('0x' + nonceHex);
+            }
+            const res = await options.client.signaturesTimestamp({
+                hash: digest.toString('base64'),
+                hashAlgo,
+                nonce: nonceHex,
+                clientData: options.clientData,
+            });
+            const tokenDer = decodeStrictBase64(res.timestamp, 'CSC /signatures/timestamp token');
+            if (verifyToken) {
+                const check = verifyTimestampToken(tokenDer, digest, {
+                    expectedNonce,
+                    isPreHashed: true,
+                    expectedHashAlgorithm: hashAlgorithm,
+                });
+                if (!check.valid) {
+                    throw new CscError(
+                        `Invalid RFC 3161 TimeStampToken from CSC /signatures/timestamp: ${check.error}`,
+                        { code: 'CSC_INVALID_RESPONSE' },
+                    );
+                }
+            }
+            return tokenDer;
+        },
+    };
 }

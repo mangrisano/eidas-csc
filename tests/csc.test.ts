@@ -640,4 +640,196 @@ describe('eidas-csc', () => {
             (e: unknown) => e instanceof CscError && e.code === 'CSC_INVALID_RESPONSE',
         );
     });
+
+    it('covers full CSC API v2.0/v2.2 endpoints: auth/login, auth/revoke, oauth2/revoke, strictCscV2, extendTransaction, timestamp + createCscTsaClient, signDoc, and async signPolling', async () => {
+        const { buildOAuth2AuthorizeUrl, revokeOAuth2Token } = await import('../src/index.js');
+        const { createCscTsaClient } = await import('../src/pades.js');
+        const { createMockCscFetch: createPublicMockFetch } = await import('../src/testing.js');
+
+        const fullMockFetch = createPublicMockFetch({
+            expectedAccessToken: 'basic-session-tok',
+            expectedOtp: '999999',
+            basicAuth: { username: 'alice', password: 'secret-password' },
+            credentials: [
+                {
+                    credentialID: 'cred-full',
+                    certificate: pki.rsaCertPem,
+                    certificateChain: [pki.rootCertPem],
+                    privateKeyPem: pki.rsaKeyPem,
+                },
+            ],
+        });
+
+        // 1. auth/login (Basic Auth + refresh_token) & auth/revoke + oauth2/revoke
+        const loginClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            fetchFn: fullMockFetch,
+        });
+        const loginRes = await loginClient.authLogin({
+            username: 'alice',
+            password: 'secret-password',
+            rememberMe: true,
+        });
+        expect(loginRes.access_token).toBe('basic-session-tok');
+        expect(loginRes.refresh_token).toBe('mock-refresh-token');
+
+        const refreshLogin = await loginClient.authLogin({ refresh_token: loginRes.refresh_token });
+        expect(refreshLogin.access_token).toBe('basic-session-tok');
+
+        // Wrong Basic credentials -> 401
+        await expect(
+            loginClient.authLogin({ username: 'alice', password: 'wrong' }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.httpStatus === 401);
+
+        const authedClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            accessToken: loginRes.access_token,
+            fetchFn: fullMockFetch,
+        });
+
+        // 2. strictCscV2 OAuth2 validation:
+        //    2a. scope=service without codeChallenge MUST throw
+        expect(() =>
+            buildOAuth2AuthorizeUrl({
+                authorizeUrl: 'https://qtsp.example.eu/oauth2/authorize',
+                clientId: 'app',
+                redirectUri: 'https://app/cb',
+                scope: 'service',
+                strictCscV2: true,
+            }),
+        ).toThrow(/codeChallenge/);
+        //    2b. hashes without hashAlgorithmOID (even with codeChallenge) MUST throw
+        expect(() =>
+            buildOAuth2AuthorizeUrl({
+                authorizeUrl: 'https://qtsp.example.eu/oauth2/authorize',
+                clientId: 'app',
+                redirectUri: 'https://app/cb',
+                scope: 'credential',
+                credentialID: 'cred-full',
+                numSignatures: 1,
+                codeChallenge: 'valid-pkce-challenge',
+                hashes: [Buffer.alloc(32).toString('base64')],
+                strictCscV2: true,
+            }),
+        ).toThrow(/hashAlgorithmOID/);
+        //    2c. valid strictCscV2 passes
+        expect(() =>
+            buildOAuth2AuthorizeUrl({
+                authorizeUrl: 'https://qtsp.example.eu/oauth2/authorize',
+                clientId: 'app',
+                redirectUri: 'https://app/cb',
+                scope: 'credential',
+                credentialID: 'cred-full',
+                numSignatures: 1,
+                codeChallenge: 'valid-pkce-challenge',
+                hashes: [Buffer.alloc(32).toString('base64')],
+                hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+                strictCscV2: true,
+            }),
+        ).not.toThrow();
+
+        // 3. credentials/extendTransaction (binding new hash per §11.9 Note 31) + async operationMode='A' + signatures/signPolling (202 JSON -> 200 completed)
+        const sampleHash = Buffer.alloc(32, 0x42).toString('base64');
+        const newHash = Buffer.alloc(32, 0x43).toString('base64');
+        const { SAD: sad1 } = await authedClient.credentialsAuthorize({
+            credentialID: 'cred-full',
+            numSignatures: 1,
+            hashes: [sampleHash],
+            hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+            OTP: '999999',
+        });
+        const { SAD: sad2 } = await authedClient.credentialsExtendTransaction({
+            credentialID: 'cred-full',
+            hashes: [newHash],
+            hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+            SAD: sad1,
+        });
+        expect(sad2).not.toBe(sad1);
+
+        const asyncSign = await authedClient.signaturesSignHash({
+            credentialID: 'cred-full',
+            SAD: sad2,
+            hashes: [newHash],
+            hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+            signAlgo: '1.2.840.113549.1.1.11',
+            operationMode: 'A',
+        });
+        expect(asyncSign.responseID).toBeDefined();
+
+        // First poll returns HTTP 202 with {"error":"accepted_request"} -> { pending: true }
+        const poll1 = await authedClient.signaturesSignPolling({ requestID: asyncSign.responseID });
+        expect(poll1.pending).toBe(true);
+        const poll2 = await authedClient.signaturesSignPolling({ requestID: asyncSign.responseID });
+        expect(poll2.pending).toBeUndefined();
+        expect(poll2.signatures).toHaveLength(1);
+
+        // 4. signatures/signDoc (negative without SAD fails; positive with SAD & signatureQualifier succeeds)
+        const docB64 = Buffer.from('%PDF-1.7 mock').toString('base64');
+        await expect(
+            authedClient.signaturesSignDoc({
+                credentialID: 'cred-full',
+                documents: [
+                    {
+                        document: docB64,
+                        signature_format: 'P',
+                        conformance_level: 'Ades-B-T',
+                        signAlgo: '1.2.840.113549.1.1.11',
+                    },
+                ],
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.cscError === 'invalid_sad');
+
+        const { SAD: sadDoc } = await authedClient.credentialsAuthorize({
+            credentialID: 'cred-full',
+            numSignatures: 1,
+            hashes: [sampleHash],
+            hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+            OTP: '999999',
+        });
+        const signDocRes = await authedClient.signaturesSignDoc({
+            signatureQualifier: 'eu_eidas_qes',
+            SAD: sadDoc,
+            documents: [
+                {
+                    document: docB64,
+                    signature_format: 'P',
+                    conformance_level: 'Ades-B-T',
+                    signAlgo: '1.2.840.113549.1.1.11',
+                },
+            ],
+        });
+        expect(signDocRes.DocumentWithSignature).toHaveLength(1);
+        expect(signDocRes.DocumentWithSignature![0]).not.toBe(docB64);
+
+        // 5. signatures/timestamp (enforces hex nonce per §11.13) + createCscTsaClient adapter
+        const cscTsa = createCscTsaClient({ client: authedClient, verifyToken: false });
+        const tstToken = await cscTsa.getTimestampToken(Buffer.alloc(32, 0x11), 'sha256');
+        expect(tstToken.toString('utf8')).toContain('MOCK-TST:2.16.840.1.101.3.4.2.1:');
+
+        // Non-hex nonce rejected by mock RSSP per CSC v2 §11.13
+        await expect(
+            authedClient.signaturesTimestamp({
+                hash: Buffer.alloc(32).toString('base64'),
+                hashAlgo: '2.16.840.1.101.3.4.2.1',
+                nonce: 'not-hex+/',
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.cscError === 'invalid_request');
+
+        // 6. auth/revoke & oauth2/revoke actually invalidate the token (subsequent call returns 401)
+        await expect(
+            authedClient.authRevoke({ token: loginRes.access_token, token_type_hint: 'access_token' }),
+        ).resolves.toBeUndefined();
+        await expect(authedClient.credentialsList()).rejects.toSatisfy(
+            (e: unknown) => e instanceof CscError && e.httpStatus === 401,
+        );
+        await expect(
+            revokeOAuth2Token({
+                revokeUrl: 'https://qtsp.example.eu/oauth2/revoke',
+                clientId: 'my-app',
+                token: 'another-token',
+                tokenTypeHint: 'refresh_token',
+                fetchFn: fullMockFetch,
+            }),
+        ).resolves.toBeUndefined();
+    });
 });

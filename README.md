@@ -117,9 +117,9 @@ const signedPdfs = await finalizeCscBatch(preparedPdfs, state, {
 ## Features
 
 - **Zero runtime dependencies** (uses native Node.js 20+ `fetch` & `node:crypto` `X509Certificate`)
-- **Full CSC API v2.0 / v2.2 client** (`info`, `credentials/list`, `credentials/info`, `credentials/sendOTP`, `credentials/authorize`, `signatures/signHash` using normative v2 `hashes`)
-- **OAuth2 + PKCE (`S256`) SCAL2 Helpers**: `generatePkcePair()`, `generateOAuth2State()`, `buildOAuth2AuthorizeUrl()` (`scope=service` & `scope=credential`), `exchangeOAuth2Code()`, `refreshOAuth2Token()`, and `useCredentialToken` support (signing without `SAD` per CSC v2 §8.2)
-- **Optional `eidas-csc/pades` bridge**: `createCscSigner`, `prepareCscBatch`, `finalizeCscBatch` with pre-flight `key.status`/`cert.status`/`multisign` validation, pre-`signHash` SHA-256 & SignedAttributes integrity verification, and `precomputedSignatures` retry recovery
+- **Complete CSC API v2.0 / v2.2 client**: `info`, `auth/login`, `auth/revoke`, `credentials/list`, `credentials/info`, `credentials/sendOTP`, `credentials/authorize`, `credentials/extendTransaction`, `signatures/signHash` (sync & async `operationMode: 'A'`), `signatures/signDoc`, `signatures/signPolling` (normative `requestID` & HTTP `202`), and `signatures/timestamp`
+- **OAuth2 + PKCE (`S256`) SCAL2 Helpers**: `generatePkcePair()`, `generateOAuth2State()`, `buildOAuth2AuthorizeUrl()` (`scope=service` & `scope=credential`, optional `strictCscV2`), `exchangeOAuth2Code()`, `refreshOAuth2Token()`, `revokeOAuth2Token()` (RFC 7009), and `useCredentialToken` support (signing without `SAD` per CSC v2 §8.2)
+- **Optional `eidas-csc/pades` bridge**: `createCscSigner`, `createCscTsaClient` (CSC `/signatures/timestamp` with hex nonce & RFC 3161 verification), `prepareCscBatch`, `finalizeCscBatch` with pre-flight `key.status`/`cert.status`/`multisign` validation, pre-`signHash` SHA-256/`ByteRange` & `SignedAttributes` integrity verification, and `precomputedSignatures` retry recovery
 - **Built-in CI Mock (`eidas-csc/testing`)**: `createMockCscFetch()` zero-dependency in-memory CSC v2 RSSP + `/oauth2/token` for Vitest/Jest tests without live QTSP credentials
 - **Modern algorithms**: RSA PKCS#1 v1.5, RSA-PSS (with `signAlgoParams`), ECDSA (DER or IEEE P1363), Ed25519, Ed448
 - **Hardened HTTP transport**: HTTPS-only by default, redirect blocking, CRLF-safe Bearer token validation, timeout covering full body streaming, bounded response size, and typed `CscError`

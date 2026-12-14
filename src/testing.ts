@@ -40,6 +40,10 @@ export interface MockCscFetchOptions {
     expectedCodeChallenge?: string;
     /** Optional OAuth2 `scope=credential` Bearer token accepted by `signatures/signHash` without a `SAD` */
     credentialAccessToken?: string;
+    /** Optional HTTP Basic Auth credentials accepted by `POST /auth/login` */
+    basicAuth?: { username: string; password: string };
+    /** Optional callback to produce a mock RFC 3161 TimeStampToken DER for `POST /signatures/timestamp` */
+    timestampProvider?: (digest: Buffer, hashAlgoOid: string) => Promise<Buffer> | Buffer;
 }
 
 const SHA256_DIGEST_INFO_PREFIX = Buffer.from('3031300d060960864801650304020105000420', 'hex');
@@ -63,7 +67,10 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
     }
 
     const activeSads = new Map<string, { credentialID: string; hashes: string[] }>();
+    const asyncJobs = new Map<string, { signatures?: string[]; DocumentWithSignature?: string[]; polls: number }>();
+    const revokedTokens = new Set<string>();
     let sadSeq = 0;
+    let jobSeq = 0;
 
     const jsonResp = (data: unknown, status = 200): Response =>
         new Response(JSON.stringify(data), {
@@ -112,6 +119,17 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
             return jsonResp({ error: 'unsupported_grant_type' }, 400);
         }
 
+        // OAuth2 revoke endpoint (RFC 7009)
+        if (url.pathname.endsWith('/oauth2/revoke')) {
+            const form = new URLSearchParams(String(init?.body ?? ''));
+            const tok = form.get('token');
+            if (!tok || !form.get('client_id')) {
+                return jsonResp({ error: 'invalid_request', error_description: 'Missing token or client_id' }, 400);
+            }
+            revokedTokens.add(tok);
+            return new Response(null, { status: 200 });
+        }
+
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         const authHeader = new Headers(init?.headers).get('authorization');
 
@@ -121,24 +139,147 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
                 name: 'eidas-csc Mock RSSP',
                 region: 'EU',
                 lang: 'en-US',
-                authType: ['oauth2code'],
+                authType: ['oauth2code', 'basic'],
                 methods: [
                     'info',
+                    'auth/login',
+                    'auth/revoke',
                     'credentials/list',
                     'credentials/info',
                     'credentials/sendOTP',
                     'credentials/authorize',
+                    'credentials/extendTransaction',
                     'signatures/signHash',
+                    'signatures/signDoc',
+                    'signatures/signPolling',
+                    'signatures/timestamp',
                 ],
             });
         }
 
+        if (path === 'auth/login') {
+            if (typeof body['refresh_token'] === 'string') {
+                if (body['refresh_token'] !== 'mock-refresh-token') {
+                    return jsonResp({ error: 'invalid_grant', error_description: 'Invalid refresh_token' }, 400);
+                }
+                return jsonResp({ access_token: expectedToken, expires_in: 3600, refresh_token: 'mock-refresh-token-2' });
+            }
+            if (options.basicAuth) {
+                const expectedBasic =
+                    'Basic ' +
+                    Buffer.from(`${options.basicAuth.username}:${options.basicAuth.password}`, 'utf8').toString('base64');
+                if (authHeader !== expectedBasic) {
+                    return jsonResp({ error: 'unauthorized_client', error_description: 'Invalid Basic credentials' }, 401);
+                }
+                return jsonResp({ access_token: expectedToken, expires_in: 3600, refresh_token: 'mock-refresh-token' });
+            }
+            return jsonResp({ error: 'unauthorized_client' }, 401);
+        }
+
+        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
         const validBearer =
-            authHeader === `Bearer ${expectedToken}` ||
-            (options.credentialAccessToken !== undefined &&
-                authHeader === `Bearer ${options.credentialAccessToken}`);
+            bearerToken !== undefined &&
+            !revokedTokens.has(bearerToken) &&
+            (bearerToken === expectedToken ||
+                (options.credentialAccessToken !== undefined &&
+                    bearerToken === options.credentialAccessToken));
         if (!validBearer) {
             return jsonResp({ error: 'unauthorized_client', error_description: 'Invalid Bearer token' }, 401);
+        }
+
+        if (path === 'auth/revoke') {
+            const tok = typeof body['token'] === 'string' ? body['token'] : undefined;
+            if (!tok) {
+                return jsonResp({ error: 'invalid_request', error_description: 'Missing token' }, 400);
+            }
+            revokedTokens.add(tok);
+            return new Response(null, { status: 204 });
+        }
+
+        if (path === 'credentials/extendTransaction') {
+            const credId = String(body['credentialID'] ?? '');
+            const sad = String(body['SAD'] ?? '');
+            const newHashes = Array.isArray(body['hashes']) ? (body['hashes'] as string[]) : undefined;
+            const entry = activeSads.get(sad);
+            if (!entry || entry.credentialID !== credId) {
+                return jsonResp({ error: 'invalid_sad', error_description: 'Cannot extend unknown SAD' }, 400);
+            }
+            activeSads.delete(sad);
+            const newSad = `MOCK-SAD-${++sadSeq}`;
+            // CSC v2 §11.9 Note 31: extendTransaction may bind new hashes to the extended SAD
+            activeSads.set(newSad, { credentialID: credId, hashes: newHashes ?? entry.hashes });
+            return jsonResp({ SAD: newSad, expiresIn: 300 });
+        }
+
+        if (path === 'signatures/timestamp') {
+            const hashB64 = String(body['hash'] ?? '');
+            const hashAlgo = String(body['hashAlgo'] ?? '');
+            const nonce = body['nonce'];
+            if (!hashB64 || !hashAlgo) {
+                return jsonResp({ error: 'invalid_request' }, 400);
+            }
+            // CSC v2 §11.13: nonce SHALL be a hex-encoded string
+            if (nonce !== undefined && (typeof nonce !== 'string' || !/^[0-9a-fA-F]+$/.test(nonce))) {
+                return jsonResp(
+                    { error: 'invalid_request', error_description: 'Invalid or non-hex "nonce" parameter' },
+                    400,
+                );
+            }
+            const tokenBuf = options.timestampProvider
+                ? await options.timestampProvider(Buffer.from(hashB64, 'base64'), hashAlgo)
+                : Buffer.from(`MOCK-TST:${hashAlgo}:${hashB64}`, 'utf8');
+            return jsonResp({ timestamp: tokenBuf.toString('base64') });
+        }
+
+        if (path === 'signatures/signDoc') {
+            const credId = typeof body['credentialID'] === 'string' ? body['credentialID'] : undefined;
+            const qualifier =
+                typeof body['signatureQualifier'] === 'string' ? body['signatureQualifier'] : undefined;
+            if (!credId && !qualifier) {
+                return jsonResp({ error: 'invalid_request', error_description: 'Missing credentialID or signatureQualifier' }, 400);
+            }
+            const sad = typeof body['SAD'] === 'string' ? body['SAD'] : undefined;
+            const isCredScopedBearer =
+                options.credentialAccessToken !== undefined &&
+                bearerToken === options.credentialAccessToken;
+            if (!isCredScopedBearer) {
+                const entry = sad ? activeSads.get(sad) : undefined;
+                if (!entry || (credId && entry.credentialID !== credId)) {
+                    return jsonResp({ error: 'invalid_sad', error_description: 'Missing or invalid SAD for signDoc' }, 400);
+                }
+                activeSads.delete(sad!);
+            }
+            const docs = Array.isArray(body['documents']) ? (body['documents'] as Array<{ document: string }>) : [];
+            const signedDocs = docs.map((d) =>
+                Buffer.concat([Buffer.from(d.document, 'base64'), Buffer.from('\n%SIGNED-BY-MOCK\n', 'ascii')]).toString(
+                    'base64',
+                ),
+            );
+            if (body['operationMode'] === 'A') {
+                const responseID = `MOCK-JOB-${++jobSeq}`;
+                asyncJobs.set(responseID, { DocumentWithSignature: signedDocs, polls: 0 });
+                return jsonResp({ responseID });
+            }
+            return jsonResp({ DocumentWithSignature: signedDocs });
+        }
+
+        if (path === 'signatures/signPolling') {
+            const requestID = String(body['requestID'] ?? '');
+            const job = asyncJobs.get(requestID);
+            if (!job) {
+                return jsonResp({ error: 'invalid_request', error_description: 'Unknown requestID' }, 400);
+            }
+            job.polls++;
+            if (job.polls === 1) {
+                // CSC v2 §11.12: HTTP 202 with JSON body {"error":"accepted_request"}
+                return jsonResp({ error: 'accepted_request', error_description: 'Request still processing' }, 202);
+            }
+            asyncJobs.delete(requestID);
+            return jsonResp(
+                job.signatures
+                    ? { signatures: job.signatures }
+                    : { DocumentWithSignature: job.DocumentWithSignature },
+            );
         }
 
         if (path === 'credentials/list') {
@@ -270,6 +411,12 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
                 }
                 throw new Error(`Mock RSSP unsupported signAlgo: ${signAlgo}`);
             });
+
+            if (body['operationMode'] === 'A') {
+                const responseID = `MOCK-JOB-${++jobSeq}`;
+                asyncJobs.set(responseID, { signatures, polls: 0 });
+                return jsonResp({ responseID });
+            }
 
             return jsonResp({ signatures });
         }

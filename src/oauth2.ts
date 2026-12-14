@@ -41,8 +41,23 @@ export interface BuildOAuth2AuthorizeUrlOptions {
     accountToken?: string;
     lang?: string;
     clientData?: string;
+    /** When true (default: false), strictly requires PKCE `codeChallenge` and `hashAlgorithmOID` when `hashes` are provided (CSC v2 §8.2) */
+    strictCscV2?: boolean;
     /** Allow `http://` authorizeUrl for local testing only (default: false) */
     allowInsecureHttp?: boolean;
+}
+
+export interface RevokeOAuth2TokenOptions {
+    /** OAuth2 revocation endpoint URL (e.g. `https://rssp.example.com/oauth2/revoke`) */
+    revokeUrl: string;
+    clientId: string;
+    clientSecret?: string;
+    token: string;
+    tokenTypeHint?: 'access_token' | 'refresh_token';
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+    allowInsecureHttp?: boolean;
+    fetchFn?: typeof fetch;
 }
 
 export interface ExchangeOAuth2CodeOptions {
@@ -136,6 +151,17 @@ export function buildOAuth2AuthorizeUrl(options: BuildOAuth2AuthorizeUrlOptions)
                 { code: 'CSC_CONFIGURATION_ERROR' },
             );
         }
+    }
+    // CSC v2 §8.2: PKCE code_challenge is REQUIRED for all OAuth2 scopes when strictCscV2 is enabled
+    if (options.strictCscV2 && !options.codeChallenge) {
+        throw new CscError('Strict CSC v2 OAuth2 requires PKCE codeChallenge (S256)', {
+            code: 'CSC_CONFIGURATION_ERROR',
+        });
+    }
+    if (options.hashes && options.hashes.length > 0 && !options.hashAlgorithmOID && options.strictCscV2) {
+        throw new CscError('Strict CSC v2 OAuth2 requires hashAlgorithmOID when hashes are provided', {
+            code: 'CSC_CONFIGURATION_ERROR',
+        });
     }
 
     url.searchParams.set('response_type', 'code');
@@ -290,4 +316,64 @@ export async function refreshOAuth2Token(
     if (options.clientSecret) params.set('client_secret', options.clientSecret);
     if (options.scope) params.set('scope', options.scope);
     return postFormToken(options.tokenUrl, params, options);
+}
+
+/**
+ * Revokes an OAuth2 access or refresh token at the CSC `/oauth2/revoke` endpoint (RFC 7009).
+ */
+export async function revokeOAuth2Token(options: RevokeOAuth2TokenOptions): Promise<void> {
+    if (!options.clientId || !options.token) {
+        throw new CscError('revokeOAuth2Token requires clientId and token', {
+            code: 'CSC_CONFIGURATION_ERROR',
+        });
+    }
+    assertHttpsUrl(options.revokeUrl, 'revokeUrl', options.allowInsecureHttp);
+    const params = new URLSearchParams({
+        client_id: options.clientId,
+        token: options.token,
+    });
+    if (options.clientSecret) params.set('client_secret', options.clientSecret);
+    if (options.tokenTypeHint) params.set('token_type_hint', options.tokenTypeHint);
+
+    const { response, rawBytes } = await fetchWithBoundedBody(
+        options.revokeUrl,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                Accept: 'application/json',
+            },
+            body: params.toString(),
+        },
+        {
+            timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            maxResponseBytes: options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+            fetchFn: options.fetchFn ?? fetch,
+            label: 'OAuth2 revoke request',
+        },
+    );
+
+    if (!response.ok) {
+        let cscError: string | undefined;
+        let cscDesc: string | undefined;
+        try {
+            const j = JSON.parse(rawBytes.toString('utf8')) as Record<string, unknown>;
+            if (typeof j['error'] === 'string') cscError = j['error'];
+            if (typeof j['error_description'] === 'string') cscDesc = j['error_description'];
+        } catch {
+            // ignore non-JSON error body
+        }
+        throw new CscError(
+            cscError
+                ? `OAuth2 revoke error "${cscError}"${cscDesc ? `: ${cscDesc}` : ''}`
+                : `OAuth2 revoke HTTP ${response.status} ${response.statusText}`,
+            {
+                code: cscError ? 'CSC_API_ERROR' : 'CSC_HTTP_ERROR',
+                httpStatus: response.status,
+                cscError,
+                cscErrorDescription: cscDesc,
+                retryable: response.status >= 500 || response.status === 429,
+            },
+        );
+    }
 }
