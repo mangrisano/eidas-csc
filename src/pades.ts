@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
     finalizeSignature,
+    PadesError,
     prepareSignature,
     type CmsHashAlgorithmName,
     type FinalizeSignatureOptions,
@@ -146,6 +147,54 @@ export type FinalizeCscBatchOptions = Omit<FinalizeSignatureOptions, 'signatureV
     extraCertificateChain?: Array<Buffer | string>;
 };
 
+function decodeStrictBase64(value: string, label: string): Buffer {
+    const cleaned = value.replace(/\s+/g, '');
+    if (cleaned.length === 0 || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+        throw new CscError(`${label} is not valid base64`, { code: 'CSC_INVALID_RESPONSE' });
+    }
+    const decoded = Buffer.from(cleaned, 'base64');
+    if (decoded.length === 0 || decoded.toString('base64') !== cleaned) {
+        throw new CscError(`${label} has invalid base64 encoding`, { code: 'CSC_INVALID_RESPONSE' });
+    }
+    return decoded;
+}
+
+function computeDigestBytes(alg: CmsHashAlgorithmName, data: Buffer): Buffer {
+    if (alg === 'shake256') {
+        return createHash('shake256', { outputLength: 64 }).update(data).digest();
+    }
+    return createHash(alg).update(data).digest();
+}
+
+function expectedSignAlgoOid(sigAlg: SignatureAlgorithm, hashAlg: CmsHashAlgorithmName): string | undefined {
+    if (sigAlg === 'ed25519') return '1.3.101.112';
+    if (sigAlg === 'ed448') return '1.3.101.113';
+    if (sigAlg === 'rsa-pss') return '1.2.840.113549.1.1.10';
+    if (sigAlg === 'rsa-pkcs1v15') {
+        switch (hashAlg) {
+            case 'sha256': return '1.2.840.113549.1.1.11';
+            case 'sha384': return '1.2.840.113549.1.1.12';
+            case 'sha512': return '1.2.840.113549.1.1.13';
+            case 'sha3-256': return '2.16.840.1.101.3.4.3.14';
+            case 'sha3-384': return '2.16.840.1.101.3.4.3.15';
+            case 'sha3-512': return '2.16.840.1.101.3.4.3.16';
+            default: return undefined;
+        }
+    }
+    if (sigAlg === 'ecdsa') {
+        switch (hashAlg) {
+            case 'sha256': return '1.2.840.10045.4.3.2';
+            case 'sha384': return '1.2.840.10045.4.3.3';
+            case 'sha512': return '1.2.840.10045.4.3.4';
+            case 'sha3-256': return '2.16.840.1.101.3.4.3.10';
+            case 'sha3-384': return '2.16.840.1.101.3.4.3.11';
+            case 'sha3-512': return '2.16.840.1.101.3.4.3.12';
+            default: return undefined;
+        }
+    }
+    return undefined;
+}
+
 /**
  * Creates a `node-pades` `Signer` backed by a CSC API v2 QTSP.
  * Ideal for single-call `signPdf()` flows (QSeal / server-side signing, static PIN/OTP,
@@ -240,13 +289,7 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 clientData: options.clientData,
             });
 
-            const sigBytes = Buffer.from(signRes.signatures[0]!, 'base64');
-            if (sigBytes.length === 0) {
-                throw new CscError('CSC /signatures/signHash decoded to an empty signature buffer', {
-                    code: 'CSC_INVALID_RESPONSE',
-                });
-            }
-            return sigBytes;
+            return decodeStrictBase64(signRes.signatures[0]!, 'CSC /signatures/signHash signature');
         },
     };
 }
@@ -391,7 +434,7 @@ export async function finalizeCscBatch(
         });
     }
 
-    // Pre-validate every preparedPdf SHA-256 and recompute expected CSC hash from signedAttrsSetDer
+    // Pre-validate every preparedPdf SHA-256, ByteRange documentDigest, SignedAttributes binding, and signAlgo
     // BEFORE invoking signatures/signHash (prevents signing-oracle tampering & burning one-time SADs)
     const firstSigAlg = state.items[0]!.signatureAlgorithm;
     const expectedHashOid = isPureEdDsaAlgorithm(firstSigAlg)
@@ -399,6 +442,12 @@ export async function finalizeCscBatch(
         : hashAlgorithmToOid(state.hashAlgorithm);
     if (state.hashAlgorithmOID !== expectedHashOid) {
         throw new CscError('PreparedCscBatchState hashAlgorithmOID does not match hashAlgorithm', {
+            code: 'CSC_BATCH_MISMATCH',
+        });
+    }
+    const expectedSigOid = expectedSignAlgoOid(firstSigAlg, state.hashAlgorithm);
+    if (!expectedSigOid || state.signAlgo !== expectedSigOid) {
+        throw new CscError('PreparedCscBatchState signAlgo does not match signatureAlgorithm/hashAlgorithm', {
             code: 'CSC_BATCH_MISMATCH',
         });
     }
@@ -420,7 +469,31 @@ export async function finalizeCscBatch(
                 { code: 'CSC_BATCH_MISMATCH' },
             );
         }
+        // Recompute actual ByteRange digest from preparedPdf and verify binding to documentDigest & signedAttrsDer
+        const [o1, l1, o2, l2] = item.byteRange;
+        if (
+            !Array.isArray(item.byteRange) ||
+            item.byteRange.length !== 4 ||
+            o1 !== 0 ||
+            l1 <= 0 ||
+            o2 <= l1 ||
+            l2 <= 0 ||
+            o2 + l2 !== pdf.length
+        ) {
+            throw new CscError(`PreparedCscBatchState item[${i}] has invalid ByteRange`, {
+                code: 'CSC_BATCH_MISMATCH',
+            });
+        }
+        const brBytes = Buffer.concat([pdf.subarray(o1, o1 + l1), pdf.subarray(o2, o2 + l2)]);
+        const recomputedDocDigest = computeDigestBytes(item.hashAlgorithm, brBytes);
+        const stateDocDigest = Buffer.from(item.documentDigestBase64, 'base64');
         const signedAttrsDer = Buffer.from(item.signedAttrsSetDerBase64, 'base64');
+        if (!recomputedDocDigest.equals(stateDocDigest) || !signedAttrsDer.includes(recomputedDocDigest)) {
+            throw new CscError(
+                `PreparedCscBatchState item[${i}] SignedAttributes are not bound to preparedPdfs[${i}] ByteRange digest`,
+                { code: 'CSC_BATCH_MISMATCH' },
+            );
+        }
         const expectedHashB64 = computeExpectedCscHashBase64(
             item.hashAlgorithm,
             item.signatureAlgorithm,
@@ -479,13 +552,22 @@ export async function finalizeCscBatch(
 
     const signedPdfs: Array<Buffer | undefined> = new Array(state.items.length);
     for (let i = 0; i < state.items.length; i++) {
-        const sigValue = Buffer.from(rawSignaturesBase64[i]!, 'base64');
-        if (sigValue.length === 0) {
-            throw new CscError(`CSC /signatures/signHash returned an empty signature at index ${i}`, {
-                code: 'CSC_INVALID_RESPONSE',
-                signatures: rawSignaturesBase64,
-                partialResults: signedPdfs,
-            });
+        let sigValue: Buffer;
+        try {
+            sigValue = decodeStrictBase64(
+                rawSignaturesBase64[i]!,
+                `CSC /signatures/signHash signature[${i}]`,
+            );
+        } catch (err) {
+            throw new CscError(
+                err instanceof Error ? err.message : `Invalid base64 signature at index ${i}`,
+                {
+                    code: 'CSC_INVALID_RESPONSE',
+                    signatures: rawSignaturesBase64,
+                    partialResults: signedPdfs,
+                    cause: err,
+                },
+            );
         }
         try {
             signedPdfs[i] = await finalizeSignature(preparedPdfs[i]!, state.items[i]!, {
@@ -494,11 +576,12 @@ export async function finalizeCscBatch(
                 certificateChain,
             });
         } catch (err) {
+            const isRetryable = err instanceof PadesError ? err.retryable : false;
             throw new CscError(
                 `Failed to finalize batch PDF at index ${i}: ${err instanceof Error ? err.message : String(err)}`,
                 {
-                    code: 'CSC_HTTP_ERROR',
-                    retryable: true,
+                    code: isRetryable ? 'CSC_HTTP_ERROR' : 'CSC_INVALID_RESPONSE',
+                    retryable: isRetryable,
                     signatures: rawSignaturesBase64,
                     partialResults: signedPdfs,
                     cause: err,
