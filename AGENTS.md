@@ -1,4 +1,4 @@
-# Repository Engineering & Workflow Rules (`eidas-csc` / `node-csc`)
+# Repository Engineering & Workflow Rules (`eidas-csc`)
 
 These rules apply to every AI assistant (GitHub Copilot, Claude Code, etc.) working on this repository.
 
