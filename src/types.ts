@@ -143,7 +143,8 @@ export interface CscCredentialsAuthorizeResponse {
 
 export interface CscSignaturesSignHashRequest {
     credentialID: string;
-    SAD: string;
+    /** Signature Activation Data (required unless authenticated with an OAuth2 `scope=credential` Bearer token) */
+    SAD?: string;
     /** Base64-encoded hashes (or raw SignedAttributes for PureEdDSA) — CSC API v2 `hashes` */
     hashes: string[];
     /** Hash algorithm OID (mandatory in CSC v2 for RSA/ECDSA; omitted for PureEdDSA) */
