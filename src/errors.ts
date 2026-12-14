@@ -15,6 +15,10 @@ export interface CscErrorOptions {
     /** CSC API v2 `error_description` field */
     cscErrorDescription?: string;
     retryable?: boolean;
+    /** Raw base64 signatures already returned by CSC `signatures/signHash` (for batch retry without re-consuming SAD) */
+    signatures?: string[];
+    /** Partially finalized PDFs from a batch when a later document failed (e.g. transient TSA/OCSP error) */
+    partialResults?: Array<Buffer | undefined>;
     cause?: unknown;
 }
 
@@ -27,6 +31,8 @@ export class CscError extends Error {
     readonly cscError?: string;
     readonly cscErrorDescription?: string;
     readonly retryable: boolean;
+    readonly signatures?: string[];
+    readonly partialResults?: Array<Buffer | undefined>;
 
     constructor(message: string, options: CscErrorOptions) {
         super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -36,5 +42,7 @@ export class CscError extends Error {
         this.cscError = options.cscError;
         this.cscErrorDescription = options.cscErrorDescription;
         this.retryable = options.retryable ?? false;
+        this.signatures = options.signatures;
+        this.partialResults = options.partialResults;
     }
 }

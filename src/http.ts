@@ -66,10 +66,17 @@ export class CscHttpTransport {
         if (this.accessToken !== undefined) {
             const token =
                 typeof this.accessToken === 'function' ? await this.accessToken() : this.accessToken;
-            if (!token || typeof token !== 'string') {
-                throw new CscError('CSC accessToken provider returned an empty token', {
-                    code: 'CSC_CONFIGURATION_ERROR',
-                });
+            // RFC 6750: reject empty or control/non-printable characters before touching Headers (prevents token leak & CRLF injection)
+            if (!token || typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token)) {
+                throw new CscError(
+                    'CSC accessToken is empty or contains invalid header characters',
+                    { code: 'CSC_CONFIGURATION_ERROR' },
+                );
+            }
+            for (const key of Object.keys(headers)) {
+                if (key.toLowerCase() === 'authorization') {
+                    delete headers[key];
+                }
             }
             headers['Authorization'] = `Bearer ${token}`;
         } else if (options?.requireAuth) {
@@ -82,6 +89,7 @@ export class CscHttpTransport {
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
         let response: Response;
+        let rawBytes: Buffer;
         try {
             response = await this.fetchFn(url, {
                 method: 'POST',
@@ -90,7 +98,10 @@ export class CscHttpTransport {
                 redirect: 'error',
                 signal: controller.signal,
             });
+            // Keep timer active through body streaming to prevent slow-body DoS
+            rawBytes = await readBoundedBody(response, this.maxResponseBytes);
         } catch (err) {
+            if (err instanceof CscError) throw err;
             const isAbort = err instanceof Error && err.name === 'AbortError';
             throw new CscError(
                 isAbort
@@ -106,7 +117,6 @@ export class CscHttpTransport {
             clearTimeout(timer);
         }
 
-        const rawBytes = await readBoundedBody(response, this.maxResponseBytes);
         const text = rawBytes.toString('utf8').trim();
 
         let json: unknown;

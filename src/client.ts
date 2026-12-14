@@ -98,9 +98,9 @@ export class CscClient {
                 code: 'CSC_CONFIGURATION_ERROR',
             });
         }
-        if (request.hash && request.hash.length !== request.numSignatures) {
+        if (request.hashes && request.hashes.length !== request.numSignatures) {
             throw new CscError(
-                `credentialsAuthorize hash length (${request.hash.length}) must match numSignatures (${request.numSignatures})`,
+                `credentialsAuthorize hashes length (${request.hashes.length}) must match numSignatures (${request.numSignatures})`,
                 { code: 'CSC_CONFIGURATION_ERROR' },
             );
         }
@@ -129,8 +129,8 @@ export class CscClient {
                 code: 'CSC_CONFIGURATION_ERROR',
             });
         }
-        if (!Array.isArray(request.hash) || request.hash.length === 0) {
-            throw new CscError('signaturesSignHash requires a non-empty hash array', {
+        if (!Array.isArray(request.hashes) || request.hashes.length === 0) {
+            throw new CscError('signaturesSignHash requires a non-empty hashes array', {
                 code: 'CSC_CONFIGURATION_ERROR',
             });
         }
@@ -139,9 +139,9 @@ export class CscClient {
             request,
             { requireAuth: true },
         );
-        if (!res || !Array.isArray(res.signatures) || res.signatures.length !== request.hash.length) {
+        if (!res || !Array.isArray(res.signatures) || res.signatures.length !== request.hashes.length) {
             throw new CscError(
-                `Invalid CSC /signatures/signHash response: expected ${request.hash.length} signatures, got ${Array.isArray(res?.signatures) ? res.signatures.length : 'none'}`,
+                `Invalid CSC /signatures/signHash response: expected ${request.hashes.length} signatures, got ${Array.isArray(res?.signatures) ? res.signatures.length : 'none'}`,
                 { code: 'CSC_INVALID_RESPONSE' },
             );
         }

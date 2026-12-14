@@ -204,7 +204,7 @@ function createMockCscFetch(pki: TestCerts): typeof fetch {
                 return jsonResp({ error: 'invalid_otp', error_description: 'Wrong OTP code' }, 400);
             }
             const sad = `SAD-${++sadCounter}`;
-            validSads.set(sad, { credentialID: body.credentialID, hashes: body.hash ?? [] });
+            validSads.set(sad, { credentialID: body.credentialID, hashes: body.hashes ?? [] });
             return jsonResp({ SAD: sad, expiresIn: 300 });
         }
 
@@ -213,13 +213,13 @@ function createMockCscFetch(pki: TestCerts): typeof fetch {
             if (
                 !sadEntry ||
                 sadEntry.credentialID !== body.credentialID ||
-                JSON.stringify(sadEntry.hashes) !== JSON.stringify(body.hash)
+                JSON.stringify(sadEntry.hashes) !== JSON.stringify(body.hashes)
             ) {
                 return jsonResp({ error: 'invalid_sad', error_description: 'SAD does not match hashes' }, 400);
             }
             validSads.delete(body.SAD);
             const c = creds[body.credentialID]!;
-            const sigs: string[] = (body.hash as string[]).map((hB64) => {
+            const sigs: string[] = (body.hashes as string[]).map((hB64) => {
                 const payload = Buffer.from(hB64, 'base64');
                 if (body.signAlgo === '1.2.840.113549.1.1.11') {
                     // RSA PKCS#1 v1.5 over pre-hashed SHA-256 DigestInfo
@@ -290,12 +290,25 @@ describe('@node-pades/csc', () => {
             client.credentialsAuthorize({
                 credentialID: 'cred-rsa',
                 numSignatures: 1,
-                hash: [Buffer.alloc(32).toString('base64')],
+                hashes: [Buffer.alloc(32).toString('base64')],
                 hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
                 OTP: '000000',
             }),
         ).rejects.toSatisfy(
             (e: unknown) => e instanceof CscError && e.code === 'CSC_API_ERROR' && e.cscError === 'invalid_otp',
+        );
+
+        // Invalid Bearer token with CRLF MUST be rejected without leaking the secret in error message
+        const badTokenClient = new CscClient({
+            baseUrl: 'https://mock-qtsp.example.com/csc/v2',
+            accessToken: 'super-secret-tok\r\nen',
+            fetchFn: mockFetch,
+        });
+        await expect(badTokenClient.credentialsList()).rejects.toSatisfy(
+            (e: unknown) =>
+                e instanceof CscError &&
+                e.code === 'CSC_CONFIGURATION_ERROR' &&
+                !e.message.includes('super-secret-tok'),
         );
     });
 
@@ -334,10 +347,29 @@ describe('@node-pades/csc', () => {
         );
 
         expect(authorizeRequest.numSignatures).toBe(2);
-        expect(authorizeRequest.hash).toHaveLength(2);
+        expect(authorizeRequest.hashes).toHaveLength(2);
 
         // Simulate persisting state in Redis / SQL
         const restoredState = JSON.parse(JSON.stringify(state));
+
+        // Security test: tampered hashesBase64 MUST fail BEFORE calling signatures/signHash (never burns SAD!)
+        let signHashCalled = false;
+        const tamperedState = {
+            ...restoredState,
+            hashesBase64: [Buffer.alloc(32, 0xaa).toString('base64'), restoredState.hashesBase64[1]],
+        };
+        await expect(
+            finalizeCscBatch(preparedPdfs, tamperedState, {
+                client: {
+                    async signaturesSignHash() {
+                        signHashCalled = true;
+                        throw new Error('should not be called');
+                    },
+                },
+                sad: 'SAD-NEVER-USED',
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_BATCH_MISMATCH');
+        expect(signHashCalled).toBe(false);
 
         // Phase 2: authorize once with SCAL2 OTP -> single SAD -> sign both PDFs
         const { SAD } = await client.credentialsAuthorize({
@@ -362,5 +394,34 @@ describe('@node-pades/csc', () => {
         await expect(
             finalizeCscBatch([preparedPdfs[0]!], restoredState, { client, sad: 'SAD-X' }),
         ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_BATCH_MISMATCH');
+
+        // Recovery test: transient TSA failure preserves err.signatures so retry succeeds via precomputedSignatures without re-authorizing SAD
+        const { SAD: sadForRecovery } = await client.credentialsAuthorize({
+            ...authorizeRequest,
+            OTP: '123456',
+        });
+        let recoveredSigs: string[] | undefined;
+        try {
+            await finalizeCscBatch(preparedPdfs, restoredState, {
+                client,
+                sad: sadForRecovery,
+                level: 'B-T',
+                tsa: {
+                    async getTimestampToken() {
+                        throw new Error('TSA temporarily unreachable');
+                    },
+                },
+            });
+        } catch (err) {
+            expect(err).toBeInstanceOf(CscError);
+            recoveredSigs = (err as CscError).signatures;
+        }
+        expect(recoveredSigs).toHaveLength(2);
+        const recoveredPdfs = await finalizeCscBatch(preparedPdfs, restoredState, {
+            precomputedSignatures: recoveredSigs,
+            level: 'B-B',
+        });
+        expect(recoveredPdfs).toHaveLength(2);
+        expect(verifyPdf(recoveredPdfs[0]!, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
     });
 });

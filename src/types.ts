@@ -134,9 +134,9 @@ export interface CscCredentialsSendOtpRequest {
 export interface CscCredentialsAuthorizeRequest {
     credentialID: string;
     numSignatures: number;
-    /** Base64-encoded document/SignedAttributes hashes (required for SCAL2) */
-    hash?: string[];
-    /** Hash algorithm OID (required when `hash` is supplied in CSC v2) */
+    /** Base64-encoded document/SignedAttributes hashes (CSC API v2 `hashes`, required for SCAL2) */
+    hashes?: string[];
+    /** Hash algorithm OID (omitted for PureEdDSA Ed25519/Ed448) */
     hashAlgorithmOID?: string;
     PIN?: string;
     OTP?: string;
@@ -153,9 +153,9 @@ export interface CscCredentialsAuthorizeResponse {
 export interface CscSignaturesSignHashRequest {
     credentialID: string;
     SAD: string;
-    /** Base64-encoded hashes (or raw SignedAttributes for PureEdDSA) */
-    hash: string[];
-    /** Hash algorithm OID (mandatory in CSC v2 for RSA/ECDSA) */
+    /** Base64-encoded hashes (or raw SignedAttributes for PureEdDSA) — CSC API v2 `hashes` */
+    hashes: string[];
+    /** Hash algorithm OID (mandatory in CSC v2 for RSA/ECDSA; omitted for PureEdDSA) */
     hashAlgorithmOID?: string;
     /** Signature algorithm OID (e.g. `1.2.840.113549.1.1.11`, `1.2.840.113549.1.1.10`, `1.2.840.10045.4.3.2`) */
     signAlgo: string;
@@ -180,7 +180,7 @@ export interface CscSignaturesSignHashResponse {
 export interface CscAuthorizationInput {
     credentialID: string;
     hashBase64: string;
-    hashAlgorithmOID: string;
+    hashAlgorithmOID?: string;
     signInput: SignInput;
 }
 
@@ -240,7 +240,7 @@ export interface PreparedCscBatchState {
     readonly version: 1;
     readonly credentialID: string;
     readonly hashAlgorithm: CmsHashAlgorithmName;
-    readonly hashAlgorithmOID: string;
+    readonly hashAlgorithmOID?: string;
     readonly signAlgo: string;
     readonly signAlgoParams?: string;
     readonly hashesBase64: string[];
@@ -258,18 +258,23 @@ export interface PrepareCscBatchResult {
     authorizeRequest: {
         credentialID: string;
         numSignatures: number;
-        hash: string[];
-        hashAlgorithmOID: string;
+        hashes: string[];
+        hashAlgorithmOID?: string;
     };
 }
 
 export type FinalizeCscBatchOptions = Omit<FinalizeSignatureOptions, 'signatureValue' | 'certificateChain'> & {
-    /** CSC API v2 client instance */
-    client: {
+    /** CSC API v2 client instance (optional when `precomputedSignatures` is supplied for retry) */
+    client?: {
         signaturesSignHash(req: CscSignaturesSignHashRequest): Promise<CscSignaturesSignHashResponse>;
     };
-    /** Signature Activation Data (SAD) obtained from `credentials/authorize` or OAuth2 SCAL2 flow */
-    sad: string;
+    /** Signature Activation Data (SAD) obtained from `credentials/authorize` (required unless `precomputedSignatures` is supplied) */
+    sad?: string;
+    /**
+     * Optional pre-obtained base64 signatures from an earlier `signatures/signHash` call
+     * (e.g. recovered from `err.signatures` after a transient TSA/OCSP error) to retry PAdES finalization without re-consuming the SAD.
+     */
+    precomputedSignatures?: string[];
     /** Optional CSC `clientData` forwarded to `signatures/signHash` */
     clientData?: string;
     /** Optional extra certificate chain to append to the chain from `credentials/info` */

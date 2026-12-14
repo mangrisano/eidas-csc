@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
     finalizeSignature,
     prepareSignature,
@@ -5,7 +6,12 @@ import {
     type Signer,
     type SignInput,
 } from 'node-pades';
-import { extractCscHashBase64, extractCscSignAlgo, hashAlgorithmToOid } from './algorithms.js';
+import {
+    buildCscHashParams,
+    computeExpectedCscHashBase64,
+    hashAlgorithmToOid,
+    isPureEdDsaAlgorithm,
+} from './algorithms.js';
 import { extractCredentialCertificates } from './client.js';
 import { CscError } from './errors.js';
 import type {
@@ -55,9 +61,7 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
         },
 
         async sign(input: SignInput): Promise<Buffer> {
-            const hashBase64 = extractCscHashBase64(input);
-            const hashAlgorithmOID = hashAlgorithmToOid(input.hashAlgorithm);
-            const { signAlgo, signAlgoParams } = extractCscSignAlgo(input);
+            const { hashBase64, hashAlgorithmOID, signAlgo, signAlgoParams } = buildCscHashParams(input);
 
             let sad: string;
             if (options.authorize) {
@@ -73,7 +77,7 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 const authRes = await options.client.credentialsAuthorize({
                     credentialID: options.credentialID,
                     numSignatures: 1,
-                    hash: [hashBase64],
+                    hashes: [hashBase64],
                     hashAlgorithmOID,
                     PIN: options.pin,
                     OTP: options.otp,
@@ -89,13 +93,11 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 });
             }
 
-            const isPureEdDsa =
-                input.signatureAlgorithm === 'ed25519' || input.signatureAlgorithm === 'ed448';
             const signRes = await options.client.signaturesSignHash({
                 credentialID: options.credentialID,
                 SAD: sad,
-                hash: [hashBase64],
-                hashAlgorithmOID: isPureEdDsa ? undefined : hashAlgorithmOID,
+                hashes: [hashBase64],
+                hashAlgorithmOID,
                 signAlgo,
                 signAlgoParams,
                 clientData: options.clientData,
@@ -147,28 +149,29 @@ export async function prepareCscBatch(
         preparedResults.push(prepareSignature(pdf, merged));
     }
 
-    const firstTbs = preparedResults[0]!.toBeSigned;
-    const hashAlgorithm = firstTbs.hashAlgorithm;
-    const hashAlgorithmOID = hashAlgorithmToOid(hashAlgorithm);
-    const { signAlgo, signAlgoParams } = extractCscSignAlgo(firstTbs);
+    const firstParams = buildCscHashParams(preparedResults[0]!.toBeSigned);
+    const hashAlgorithm = preparedResults[0]!.toBeSigned.hashAlgorithm;
+    const { hashAlgorithmOID, signAlgo, signAlgoParams } = firstParams;
 
     // CSC /signatures/signHash accepts one (hashAlgorithmOID, signAlgo, signAlgoParams) per batch call
+    const hashesBase64: string[] = [firstParams.hashBase64];
     for (let i = 1; i < preparedResults.length; i++) {
         const tbs = preparedResults[i]!.toBeSigned;
-        const itemAlgo = extractCscSignAlgo(tbs);
+        const itemParams = buildCscHashParams(tbs);
         if (
             tbs.hashAlgorithm !== hashAlgorithm ||
-            itemAlgo.signAlgo !== signAlgo ||
-            itemAlgo.signAlgoParams !== signAlgoParams
+            itemParams.hashAlgorithmOID !== hashAlgorithmOID ||
+            itemParams.signAlgo !== signAlgo ||
+            itemParams.signAlgoParams !== signAlgoParams
         ) {
             throw new CscError(
                 `All documents in a CSC batch must share the same hashAlgorithm and signatureAlgorithm (mismatch at document index ${i})`,
                 { code: 'CSC_BATCH_MISMATCH' },
             );
         }
+        hashesBase64.push(itemParams.hashBase64);
     }
 
-    const hashesBase64 = preparedResults.map((r) => extractCscHashBase64(r.toBeSigned));
     const state: PreparedCscBatchState = {
         version: 1,
         credentialID: options.credentialID,
@@ -187,7 +190,7 @@ export async function prepareCscBatch(
         authorizeRequest: {
             credentialID: options.credentialID,
             numSignatures: hashesBase64.length,
-            hash: hashesBase64,
+            hashes: hashesBase64,
             hashAlgorithmOID,
         },
     };
@@ -195,16 +198,23 @@ export async function prepareCscBatch(
 
 /**
  * Phase 2 of stateless two-step CSC API v2 signing:
- * invokes `signatures/signHash` once with the authorized `sad` for all documents in the batch,
- * then injects each signature into its prepared PDF and upgrades to the requested PAdES level
- * (`B-B`, `B-T`, `B-LT`, `B-LTA`).
+ * strictly verifies `preparedPdfs` and recomputes all expected hashes from `state.items` BEFORE calling
+ * `signatures/signHash` (preventing SCAL1 signing-oracle tampering and SCAL2 SAD burn on corrupted PDFs),
+ * then injects each signature and upgrades to the requested PAdES level (`B-B`, `B-T`, `B-LT`, `B-LTA`).
  */
 export async function finalizeCscBatch(
     preparedPdfs: Buffer[],
     state: PreparedCscBatchState,
     options: FinalizeCscBatchOptions,
 ): Promise<Buffer[]> {
-    if (!state || state.version !== 1 || !Array.isArray(state.items) || state.items.length === 0) {
+    if (
+        !state ||
+        state.version !== 1 ||
+        !Array.isArray(state.items) ||
+        state.items.length === 0 ||
+        !Array.isArray(state.hashesBase64) ||
+        !Array.isArray(state.certificateChainBase64)
+    ) {
         throw new CscError('Invalid or unsupported PreparedCscBatchState', {
             code: 'CSC_CONFIGURATION_ERROR',
         });
@@ -220,48 +230,121 @@ export async function finalizeCscBatch(
             code: 'CSC_BATCH_MISMATCH',
         });
     }
-    if (!options.sad) {
-        throw new CscError('finalizeCscBatch requires a non-empty sad', {
-            code: 'CSC_CONFIGURATION_ERROR',
+
+    // Pre-validate every preparedPdf SHA-256 and recompute expected CSC hash from signedAttrsSetDer
+    // BEFORE invoking signatures/signHash (prevents signing-oracle tampering & burning one-time SADs)
+    const firstSigAlg = state.items[0]!.signatureAlgorithm;
+    const expectedHashOid = isPureEdDsaAlgorithm(firstSigAlg)
+        ? undefined
+        : hashAlgorithmToOid(state.hashAlgorithm);
+    if (state.hashAlgorithmOID !== expectedHashOid) {
+        throw new CscError('PreparedCscBatchState hashAlgorithmOID does not match hashAlgorithm', {
+            code: 'CSC_BATCH_MISMATCH',
         });
     }
+    for (let i = 0; i < state.items.length; i++) {
+        const item = state.items[i]!;
+        const pdf = preparedPdfs[i];
+        if (!Buffer.isBuffer(pdf)) {
+            throw new CscError(`preparedPdfs[${i}] is not a Buffer`, { code: 'CSC_BATCH_MISMATCH' });
+        }
+        if (item.hashAlgorithm !== state.hashAlgorithm || item.signatureAlgorithm !== firstSigAlg) {
+            throw new CscError(`PreparedCscBatchState item[${i}] algorithm mismatch`, {
+                code: 'CSC_BATCH_MISMATCH',
+            });
+        }
+        const actualSha256 = createHash('sha256').update(pdf).digest('hex');
+        if (actualSha256 !== item.preparedPdfSha256) {
+            throw new CscError(
+                `preparedPdfs[${i}] SHA-256 does not match PreparedCscBatchState (corrupted or reordered PDF)`,
+                { code: 'CSC_BATCH_MISMATCH' },
+            );
+        }
+        const signedAttrsDer = Buffer.from(item.signedAttrsSetDerBase64, 'base64');
+        const expectedHashB64 = computeExpectedCscHashBase64(
+            item.hashAlgorithm,
+            item.signatureAlgorithm,
+            signedAttrsDer,
+        );
+        if (state.hashesBase64[i] !== expectedHashB64) {
+            throw new CscError(
+                `PreparedCscBatchState hashesBase64[${i}] does not match SignedAttributes digest`,
+                { code: 'CSC_BATCH_MISMATCH' },
+            );
+        }
+    }
 
-    const firstSigAlg = state.items[0]!.signatureAlgorithm;
-    const isPureEdDsa = firstSigAlg === 'ed25519' || firstSigAlg === 'ed448';
-
-    const signRes = await options.client.signaturesSignHash({
-        credentialID: state.credentialID,
-        SAD: options.sad,
-        hash: state.hashesBase64,
-        hashAlgorithmOID: isPureEdDsa ? undefined : state.hashAlgorithmOID,
-        signAlgo: state.signAlgo,
-        signAlgoParams: state.signAlgoParams,
-        clientData: options.clientData,
-    });
+    let rawSignaturesBase64: string[];
+    if (options.precomputedSignatures) {
+        if (options.precomputedSignatures.length !== state.items.length) {
+            throw new CscError(
+                `precomputedSignatures length (${options.precomputedSignatures.length}) does not match batch size (${state.items.length})`,
+                { code: 'CSC_BATCH_MISMATCH' },
+            );
+        }
+        rawSignaturesBase64 = options.precomputedSignatures;
+    } else {
+        if (!options.client || !options.sad) {
+            throw new CscError(
+                'finalizeCscBatch requires either (client + sad) or precomputedSignatures',
+                { code: 'CSC_CONFIGURATION_ERROR' },
+            );
+        }
+        const signRes = await options.client.signaturesSignHash({
+            credentialID: state.credentialID,
+            SAD: options.sad,
+            hashes: state.hashesBase64,
+            hashAlgorithmOID: state.hashAlgorithmOID,
+            signAlgo: state.signAlgo,
+            signAlgoParams: state.signAlgoParams,
+            clientData: options.clientData,
+        });
+        rawSignaturesBase64 = signRes.signatures;
+    }
 
     const certificateChain: Array<Buffer | string> = [
         ...state.certificateChainBase64.map((b64) => Buffer.from(b64, 'base64')),
         ...(options.extraCertificateChain ?? []),
     ];
 
-    const { client: _c, sad: _s, clientData: _cd, extraCertificateChain: _ec, ...padesFinalizeOpts } =
-        options;
+    const {
+        client: _c,
+        sad: _s,
+        precomputedSignatures: _ps,
+        clientData: _cd,
+        extraCertificateChain: _ec,
+        ...padesFinalizeOpts
+    } = options;
 
-    const signedPdfs: Buffer[] = [];
+    const signedPdfs: Array<Buffer | undefined> = new Array(state.items.length);
     for (let i = 0; i < state.items.length; i++) {
-        const sigValue = Buffer.from(signRes.signatures[i]!, 'base64');
+        const sigValue = Buffer.from(rawSignaturesBase64[i]!, 'base64');
         if (sigValue.length === 0) {
             throw new CscError(`CSC /signatures/signHash returned an empty signature at index ${i}`, {
                 code: 'CSC_INVALID_RESPONSE',
+                signatures: rawSignaturesBase64,
+                partialResults: signedPdfs,
             });
         }
-        const signed = await finalizeSignature(preparedPdfs[i]!, state.items[i]!, {
-            ...padesFinalizeOpts,
-            signatureValue: sigValue,
-            certificateChain,
-        });
-        signedPdfs.push(signed);
+        try {
+            signedPdfs[i] = await finalizeSignature(preparedPdfs[i]!, state.items[i]!, {
+                ...padesFinalizeOpts,
+                signatureValue: sigValue,
+                certificateChain,
+            });
+        } catch (err) {
+            throw new CscError(
+                `Failed to finalize batch PDF at index ${i}: ${err instanceof Error ? err.message : String(err)}`,
+                {
+                    code: 'CSC_HTTP_ERROR',
+                    retryable: true,
+                    signatures: rawSignaturesBase64,
+                    partialResults: signedPdfs,
+                    cause: err,
+                },
+            );
+        }
     }
 
-    return signedPdfs;
+    return signedPdfs as Buffer[];
 }

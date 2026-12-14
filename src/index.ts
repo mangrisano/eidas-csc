@@ -1,7 +1,13 @@
 // CSC API v2 client & helpers
 export { CscClient, extractCredentialCertificates } from './client.js';
 export { CscError, type CscErrorCode, type CscErrorOptions } from './errors.js';
-export { extractCscHashBase64, extractCscSignAlgo, hashAlgorithmToOid } from './algorithms.js';
+export {
+    buildCscHashParams,
+    computeExpectedCscHashBase64,
+    extractCscHashBase64,
+    extractCscSignAlgo,
+    hashAlgorithmToOid,
+} from './algorithms.js';
 
 // High-level node-pades remote signing bridge
 export { createCscSigner, prepareCscBatch, finalizeCscBatch } from './pades.js';
