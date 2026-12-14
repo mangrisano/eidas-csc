@@ -419,4 +419,128 @@ describe('eidas-csc', () => {
         expect(recoveredPdfs).toHaveLength(2);
         expect(verifyPdf(recoveredPdfs[0]!, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
     });
+
+    it('supports OAuth2 + PKCE SCAL2 helpers, pre-flight multisign/key/cert validation, and eidas-csc/testing mock RSSP', async () => {
+        const {
+            buildOAuth2AuthorizeUrl,
+            exchangeOAuth2Code,
+            generateOAuth2State,
+            generatePkcePair,
+            refreshOAuth2Token,
+        } = await import('../src/index.js');
+        const { createMockCscFetch: createPublicMockFetch } = await import('../src/testing.js');
+
+        // 1. OAuth2 PKCE + SCAL2 authorize URL builder
+        const pkce = generatePkcePair();
+        expect(pkce.codeVerifier.length).toBeGreaterThanOrEqual(43);
+        expect(pkce.codeChallengeMethod).toBe('S256');
+        const stateToken = generateOAuth2State();
+        const sampleHash = Buffer.alloc(32, 0xab).toString('base64');
+
+        const authUrlStr = buildOAuth2AuthorizeUrl({
+            authorizeUrl: 'https://qtsp.example.eu/oauth2/authorize',
+            clientId: 'my-saas-app',
+            redirectUri: 'https://app.example.eu/cb',
+            scope: 'credential',
+            state: stateToken,
+            codeChallenge: pkce.codeChallenge,
+            credentialID: 'cred-rsa',
+            numSignatures: 1,
+            hashes: [sampleHash],
+            hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+        });
+        const authUrl = new URL(authUrlStr);
+        expect(authUrl.searchParams.get('scope')).toBe('credential');
+        expect(authUrl.searchParams.get('code_challenge')).toBe(pkce.codeChallenge);
+        expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256');
+        expect(authUrl.searchParams.get('hashes')).toBe(Buffer.alloc(32, 0xab).toString('base64url'));
+
+        // HTTPS enforced on OAuth2 URLs
+        expect(() =>
+            buildOAuth2AuthorizeUrl({
+                authorizeUrl: 'http://insecure.example.eu/oauth2/authorize',
+                clientId: 'app',
+                redirectUri: 'https://app/cb',
+                scope: 'service',
+            }),
+        ).toThrow(CscError);
+
+        // 2. Public eidas-csc/testing mock RSSP (with PKCE validation, credentialAccessToken, multisign=1, disabled key)
+        const pubMockFetch = createPublicMockFetch({
+            expectedAccessToken: 'oauth-token-123',
+            expectedAuthCode: 'auth-code-xyz',
+            expectedCodeChallenge: pkce.codeChallenge,
+            credentialAccessToken: 'oauth-cred-token-999',
+            expectedOtp: '654321',
+            credentials: [
+                {
+                    credentialID: 'cred-limit-1',
+                    certificate: pki.rsaCertPem,
+                    certificateChain: [pki.rootCertPem],
+                    privateKeyPem: pki.rsaKeyPem,
+                    multisign: 1,
+                },
+                {
+                    credentialID: 'cred-disabled',
+                    certificate: pki.rsaCertPem,
+                    privateKeyPem: pki.rsaKeyPem,
+                    keyStatus: 'disabled',
+                },
+            ],
+        });
+
+        const tokenRes = await exchangeOAuth2Code({
+            tokenUrl: 'https://qtsp.example.eu/oauth2/token',
+            clientId: 'my-saas-app',
+            code: 'auth-code-xyz',
+            redirectUri: 'https://app.example.eu/cb',
+            codeVerifier: pkce.codeVerifier,
+            fetchFn: pubMockFetch,
+        });
+        expect(tokenRes.accessToken).toBe('oauth-token-123');
+        expect(tokenRes.refreshToken).toBe('mock-refresh-token');
+
+        const refreshed = await refreshOAuth2Token({
+            tokenUrl: 'https://qtsp.example.eu/oauth2/token',
+            clientId: 'my-saas-app',
+            refreshToken: tokenRes.refreshToken!,
+            fetchFn: pubMockFetch,
+        });
+        expect(refreshed.accessToken).toBe('oauth-token-123');
+
+        const pubClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            accessToken: tokenRes.accessToken,
+            fetchFn: pubMockFetch,
+        });
+
+        // Pre-flight multisign=1 MUST reject a 2-PDF batch before preparing/authorizing
+        const pdf = createMinimalPdf('Multisign check');
+        await expect(
+            prepareCscBatch([pdf, pdf], { client: pubClient, credentialID: 'cred-limit-1' }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_BATCH_MISMATCH');
+
+        // Pre-flight disabled key MUST fail fast
+        await expect(
+            prepareCscBatch([pdf], { client: pubClient, credentialID: 'cred-disabled' }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_CONFIGURATION_ERROR');
+
+        // Single PDF succeeds end-to-end with eidas-csc/testing mock (both OTP+SAD and OAuth2 scope=credential without SAD)
+        const singleSigner = createCscSigner({ client: pubClient, credentialID: 'cred-limit-1', otp: '654321' });
+        const signedViaMock = await signPdf(pdf, { signer: singleSigner, level: 'B-B' });
+        expect(verifyPdf(signedViaMock, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        const credScopedClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            accessToken: 'oauth-cred-token-999',
+            fetchFn: pubMockFetch,
+        });
+        const credTokenSigner = createCscSigner({
+            client: credScopedClient,
+            credentialID: 'cred-limit-1',
+            useCredentialToken: true,
+        });
+        const signedViaCredToken = await signPdf(pdf, { signer: credTokenSigner, level: 'B-B' });
+        expect(verifyPdf(signedViaCredToken, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+    });
 });

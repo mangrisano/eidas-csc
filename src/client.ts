@@ -124,8 +124,8 @@ export class CscClient {
     async signaturesSignHash(
         request: CscSignaturesSignHashRequest,
     ): Promise<CscSignaturesSignHashResponse> {
-        if (!request.credentialID || !request.SAD) {
-            throw new CscError('signaturesSignHash requires credentialID and SAD', {
+        if (!request.credentialID) {
+            throw new CscError('signaturesSignHash requires credentialID', {
                 code: 'CSC_CONFIGURATION_ERROR',
             });
         }

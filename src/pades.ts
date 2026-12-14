@@ -68,6 +68,8 @@ export interface CreateCscSignerOptions {
     clientData?: string;
     /** Optional pre-obtained SAD (for SCAL1 or externally authorized flow) */
     sad?: string;
+    /** Set true when `client` already carries an OAuth2 `scope=credential` Bearer token (omits `SAD` per CSC v2 §8.2) */
+    useCredentialToken?: boolean;
     /** Optional custom callback to obtain a SAD (e.g. prompting user for OTP or exchanging OAuth2 code) */
     authorize?: (input: CscAuthorizationInput) => Promise<string>;
 }
@@ -129,8 +131,10 @@ export type FinalizeCscBatchOptions = Omit<FinalizeSignatureOptions, 'signatureV
     client?: {
         signaturesSignHash(req: CscSignaturesSignHashRequest): Promise<CscSignaturesSignHashResponse>;
     };
-    /** Signature Activation Data (SAD) obtained from `credentials/authorize` (required unless `precomputedSignatures` is supplied) */
+    /** Signature Activation Data (SAD) obtained from `credentials/authorize` (required unless `useCredentialToken` or `precomputedSignatures` is supplied) */
     sad?: string;
+    /** Set true when `client` already carries an OAuth2 `scope=credential` Bearer token (omits `SAD` per CSC v2 §8.2) */
+    useCredentialToken?: boolean;
     /**
      * Optional pre-obtained base64 signatures from an earlier `signatures/signHash` call
      * (e.g. recovered from `err.signatures` after a transient TSA/OCSP error) to retry PAdES finalization without re-consuming the SAD.
@@ -162,6 +166,18 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 credentialID: options.credentialID,
                 certificates: 'chain',
             });
+            if (info.key?.status && info.key.status !== 'enabled') {
+                throw new CscError(
+                    `CSC credential "${options.credentialID}" key is "${info.key.status}" (expected "enabled")`,
+                    { code: 'CSC_CONFIGURATION_ERROR' },
+                );
+            }
+            if (info.cert?.status && info.cert.status !== 'valid') {
+                throw new CscError(
+                    `CSC credential "${options.credentialID}" certificate is "${info.cert.status}" (expected "valid")`,
+                    { code: 'CSC_CONFIGURATION_ERROR' },
+                );
+            }
             cachedCerts = extractCredentialCertificates(info);
         }
         return cachedCerts;
@@ -182,8 +198,10 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
         async sign(input: SignInput): Promise<Buffer> {
             const { hashBase64, hashAlgorithmOID, signAlgo, signAlgoParams } = buildCscHashParams(input);
 
-            let sad: string;
-            if (options.authorize) {
+            let sad: string | undefined;
+            if (options.useCredentialToken) {
+                sad = undefined;
+            } else if (options.authorize) {
                 sad = await options.authorize({
                     credentialID: options.credentialID,
                     hashBase64,
@@ -206,7 +224,7 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
                 sad = authRes.SAD;
             }
 
-            if (!sad) {
+            if (!options.useCredentialToken && !sad) {
                 throw new CscError('CSC authorization returned an empty SAD', {
                     code: 'CSC_INVALID_RESPONSE',
                 });
@@ -214,7 +232,7 @@ export function createCscSigner(options: CreateCscSignerOptions): Signer {
 
             const signRes = await options.client.signaturesSignHash({
                 credentialID: options.credentialID,
-                SAD: sad,
+                ...(sad ? { SAD: sad } : {}),
                 hashes: [hashBase64],
                 hashAlgorithmOID,
                 signAlgo,
@@ -258,6 +276,29 @@ export async function prepareCscBatch(
         credentialID: options.credentialID,
         certificates: 'chain',
     });
+    if (info.key?.status && info.key.status !== 'enabled') {
+        throw new CscError(
+            `CSC credential "${options.credentialID}" key is "${info.key.status}" (expected "enabled")`,
+            { code: 'CSC_CONFIGURATION_ERROR' },
+        );
+    }
+    if (info.cert?.status && info.cert.status !== 'valid') {
+        throw new CscError(
+            `CSC credential "${options.credentialID}" certificate is "${info.cert.status}" (expected "valid")`,
+            { code: 'CSC_CONFIGURATION_ERROR' },
+        );
+    }
+    if (
+        typeof info.multisign === 'number' &&
+        Number.isInteger(info.multisign) &&
+        info.multisign > 0 &&
+        documents.length > info.multisign
+    ) {
+        throw new CscError(
+            `Batch size (${documents.length}) exceeds credential multisign limit (${info.multisign})`,
+            { code: 'CSC_BATCH_MISMATCH' },
+        );
+    }
     const { leafDer, chainDer } = extractCredentialCertificates(info);
 
     const preparedResults: PrepareSignatureResult[] = [];
@@ -403,15 +444,15 @@ export async function finalizeCscBatch(
         }
         rawSignaturesBase64 = options.precomputedSignatures;
     } else {
-        if (!options.client || !options.sad) {
+        if (!options.client || (!options.sad && !options.useCredentialToken)) {
             throw new CscError(
-                'finalizeCscBatch requires either (client + sad) or precomputedSignatures',
+                'finalizeCscBatch requires (client + sad), (client + useCredentialToken), or precomputedSignatures',
                 { code: 'CSC_CONFIGURATION_ERROR' },
             );
         }
         const signRes = await options.client.signaturesSignHash({
             credentialID: state.credentialID,
-            SAD: options.sad,
+            ...(options.sad ? { SAD: options.sad } : {}),
             hashes: state.hashesBase64,
             hashAlgorithmOID: state.hashAlgorithmOID,
             signAlgo: state.signAlgo,
@@ -429,6 +470,7 @@ export async function finalizeCscBatch(
     const {
         client: _c,
         sad: _s,
+        useCredentialToken: _uct,
         precomputedSignatures: _ps,
         clientData: _cd,
         extraCertificateChain: _ec,
