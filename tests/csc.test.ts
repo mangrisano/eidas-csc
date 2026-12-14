@@ -5,13 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { signPdf, verifyPdf } from 'node-pades';
-import {
-    CscClient,
-    CscError,
-    createCscSigner,
-    finalizeCscBatch,
-    prepareCscBatch,
-} from '../src/index.js';
+import { CscClient, CscError } from '../src/index.js';
+import { createCscSigner, finalizeCscBatch, prepareCscBatch } from '../src/pades.js';
 
 interface TestCerts {
     dir: string;
@@ -255,7 +250,7 @@ function createMockCscFetch(pki: TestCerts): typeof fetch {
     }) as typeof fetch;
 }
 
-describe('@node-pades/csc', () => {
+describe('node-csc', () => {
     let pki: TestCerts;
     let mockFetch: typeof fetch;
     let client: CscClient;

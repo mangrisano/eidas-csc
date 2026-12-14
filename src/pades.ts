@@ -2,26 +2,145 @@ import { createHash } from 'node:crypto';
 import {
     finalizeSignature,
     prepareSignature,
+    type CmsHashAlgorithmName,
+    type FinalizeSignatureOptions,
+    type PrepareSignatureOptions,
     type PrepareSignatureResult,
+    type PreparedSignatureState,
+    type SignatureAlgorithm,
     type Signer,
     type SignInput,
 } from 'node-pades';
 import {
     buildCscHashParams,
     computeExpectedCscHashBase64,
+    extractCscHashBase64,
+    extractCscSignAlgo,
     hashAlgorithmToOid,
     isPureEdDsaAlgorithm,
 } from './algorithms.js';
 import { extractCredentialCertificates } from './client.js';
 import { CscError } from './errors.js';
 import type {
-    CreateCscSignerOptions,
-    FinalizeCscBatchOptions,
-    PrepareCscBatchDocument,
-    PrepareCscBatchOptions,
-    PrepareCscBatchResult,
-    PreparedCscBatchState,
+    CscCredentialsAuthorizeRequest,
+    CscCredentialsAuthorizeResponse,
+    CscCredentialsInfoRequest,
+    CscCredentialsInfoResponse,
+    CscSignaturesSignHashRequest,
+    CscSignaturesSignHashResponse,
 } from './types.js';
+
+export {
+    buildCscHashParams,
+    computeExpectedCscHashBase64,
+    extractCscHashBase64,
+    extractCscSignAlgo,
+    hashAlgorithmToOid,
+};
+
+export interface CscAuthorizationInput {
+    credentialID: string;
+    hashBase64: string;
+    hashAlgorithmOID?: string;
+    signInput: SignInput;
+}
+
+export interface CreateCscSignerOptions {
+    /** CSC API v2 client instance */
+    client: {
+        credentialsInfo(req: CscCredentialsInfoRequest): Promise<CscCredentialsInfoResponse>;
+        credentialsAuthorize(req: CscCredentialsAuthorizeRequest): Promise<CscCredentialsAuthorizeResponse>;
+        signaturesSignHash(req: CscSignaturesSignHashRequest): Promise<CscSignaturesSignHashResponse>;
+    };
+    /** CSC credentialID to sign with */
+    credentialID: string;
+    /** Optional explicit signature algorithm override (inferred from certificate if omitted) */
+    signatureAlgorithm?: SignatureAlgorithm;
+    /** Optional RSA-PSS salt length in bytes */
+    pssSaltLength?: number;
+    /**
+     * Static PIN / OTP / clientData for automatic `credentials/authorize` (e.g. QSeal / server-side signing).
+     * Ignored when `authorize` callback or `sad` is provided.
+     */
+    pin?: string;
+    otp?: string;
+    description?: string;
+    clientData?: string;
+    /** Optional pre-obtained SAD (for SCAL1 or externally authorized flow) */
+    sad?: string;
+    /** Optional custom callback to obtain a SAD (e.g. prompting user for OTP or exchanging OAuth2 code) */
+    authorize?: (input: CscAuthorizationInput) => Promise<string>;
+}
+
+/** Per-document signing options for `prepareCscBatch()` (certificate is fetched automatically from CSC) */
+export type CscBatchDocumentOptions = Omit<PrepareSignatureOptions, 'certificate'>;
+
+export interface PrepareCscBatchDocument {
+    /** Original PDF buffer */
+    pdf: Buffer;
+    /** Optional per-document PAdES prepare options */
+    options?: CscBatchDocumentOptions;
+}
+
+export interface PrepareCscBatchOptions {
+    /** CSC API v2 client instance */
+    client: {
+        credentialsInfo(req: CscCredentialsInfoRequest): Promise<CscCredentialsInfoResponse>;
+    };
+    /** CSC credentialID to sign with */
+    credentialID: string;
+    /** Default options applied to all documents in the batch (overridden by per-document options) */
+    defaults?: CscBatchDocumentOptions;
+}
+
+/**
+ * JSON-serializable batch state produced by `prepareCscBatch()` and consumed by `finalizeCscBatch()`.
+ * Safe to store in Redis / SQL while waiting for user OTP / OAuth2 SCAL2 approval.
+ */
+export interface PreparedCscBatchState {
+    readonly version: 1;
+    readonly credentialID: string;
+    readonly hashAlgorithm: CmsHashAlgorithmName;
+    readonly hashAlgorithmOID?: string;
+    readonly signAlgo: string;
+    readonly signAlgoParams?: string;
+    readonly hashesBase64: string[];
+    /** Base64-encoded DER intermediate/root CA certificates returned by `credentials/info` */
+    readonly certificateChainBase64: string[];
+    readonly items: PreparedSignatureState[];
+}
+
+export interface PrepareCscBatchResult {
+    /** Prepared PDFs with patched `/ByteRange` and zero-filled `/Contents` placeholders */
+    preparedPdfs: Buffer[];
+    /** JSON-serializable state to persist until `finalizeCscBatch()` */
+    state: PreparedCscBatchState;
+    /** Ready-to-send fields for `csc.credentialsAuthorize()` or OAuth2 SCAL2 authorization */
+    authorizeRequest: {
+        credentialID: string;
+        numSignatures: number;
+        hashes: string[];
+        hashAlgorithmOID?: string;
+    };
+}
+
+export type FinalizeCscBatchOptions = Omit<FinalizeSignatureOptions, 'signatureValue' | 'certificateChain'> & {
+    /** CSC API v2 client instance (optional when `precomputedSignatures` is supplied for retry) */
+    client?: {
+        signaturesSignHash(req: CscSignaturesSignHashRequest): Promise<CscSignaturesSignHashResponse>;
+    };
+    /** Signature Activation Data (SAD) obtained from `credentials/authorize` (required unless `precomputedSignatures` is supplied) */
+    sad?: string;
+    /**
+     * Optional pre-obtained base64 signatures from an earlier `signatures/signHash` call
+     * (e.g. recovered from `err.signatures` after a transient TSA/OCSP error) to retry PAdES finalization without re-consuming the SAD.
+     */
+    precomputedSignatures?: string[];
+    /** Optional CSC `clientData` forwarded to `signatures/signHash` */
+    clientData?: string;
+    /** Optional extra certificate chain to append to the chain from `credentials/info` */
+    extraCertificateChain?: Array<Buffer | string>;
+};
 
 /**
  * Creates a `node-pades` `Signer` backed by a CSC API v2 QTSP.

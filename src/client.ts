@@ -1,4 +1,4 @@
-import { parseCertificate } from 'node-pades';
+import { X509Certificate } from 'node:crypto';
 import { CscError } from './errors.js';
 import { CscHttpTransport } from './http.js';
 import type {
@@ -175,11 +175,11 @@ export function extractCredentialCertificates(info: CscCredentialsInfoResponse):
                 code: 'CSC_INVALID_RESPONSE',
             });
         }
-        // CSC v2 certificates are base64-encoded DER (some RSSPs include PEM headers — parseCertificate handles both)
+        // CSC v2 certificates are base64-encoded DER (some RSSPs include PEM headers — X509Certificate handles both)
         const trimmed = entry.trim();
         const input = trimmed.includes('-----BEGIN') ? trimmed : Buffer.from(trimmed, 'base64');
         try {
-            return parseCertificate(input).rawDer;
+            return Buffer.from(new X509Certificate(input).raw);
         } catch (err) {
             throw new CscError(`CSC cert.certificates[${idx}] is not a valid X.509 certificate`, {
                 code: 'CSC_INVALID_RESPONSE',

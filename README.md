@@ -1,25 +1,59 @@
-# @node-pades/csc
+# node-csc
 
-Zero-dependency **CSC API v2** (Cloud Signature Consortium) client and **PAdES** remote signing adapter for [`node-pades`](https://www.npmjs.com/package/node-pades).
+Zero-dependency **CSC API v2** (Cloud Signature Consortium v2.0 / v2.2) client for Node.js, with an optional **`node-csc/pades`** remote signing adapter for [`node-pades`](https://www.npmjs.com/package/node-pades).
 
-Designed for **eIDAS QES / QSeal** remote signing with European QTSPs (SCAL2, OTP/push, OAuth2, and multi-document batch signing with a single SAD).
+Works standalone for **any** remote signature format (**PAdES**, **CAdES**, **XAdES**, **JAdES**) with European QTSPs (SCAL2, QES / QSeal, OTP/push, OAuth2, and multi-document batch signing with a single SAD).
 
 ## Installation
 
 ```bash
-npm install node-pades @node-pades/csc
+# Standalone CSC API v2 client (zero dependencies)
+npm install node-csc
+
+# With optional PAdES PDF remote signing bridge (node-csc/pades)
+npm install node-csc node-pades
 ```
 
-Requires Node.js `>= 20.0.0` and `node-pades >= 0.6.0`.
+Requires Node.js `>= 20.0.0`.
 
-## Quick Start 1: Single-Call Signing (`createCscSigner`)
+## Quick Start 1: Standalone CSC API v2 Client (CAdES / XAdES / JAdES / any hash)
 
-Ideal for **QSeal** (automatic server-side signing) or interactive PIN/OTP signing:
+```ts
+import { CscClient } from 'node-csc';
+
+const csc = new CscClient({
+    baseUrl: 'https://rssp.example.com/csc/v2',
+    accessToken: async () => await getOAuthAccessToken(),
+});
+
+const { credentialIDs } = await csc.credentialsList();
+const info = await csc.credentialsInfo({ credentialID: credentialIDs[0]!, certificates: 'chain' });
+
+const { SAD } = await csc.credentialsAuthorize({
+    credentialID: credentialIDs[0]!,
+    numSignatures: 1,
+    hashes: [digestBase64],
+    hashAlgorithmOID: '2.16.840.1.101.3.4.2.1', // SHA-256
+    PIN: userPin,
+    OTP: userOtp,
+});
+
+const { signatures } = await csc.signaturesSignHash({
+    credentialID: credentialIDs[0]!,
+    SAD,
+    hashes: [digestBase64],
+    hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+    signAlgo: '1.2.840.113549.1.1.11', // sha256WithRSAEncryption
+});
+```
+
+## Quick Start 2: Single-Call PAdES Signing (`node-csc/pades`)
 
 ```ts
 import { readFileSync, writeFileSync } from 'node:fs';
 import { signPdf } from 'node-pades';
-import { CscClient, createCscSigner } from '@node-pades/csc';
+import { CscClient } from 'node-csc';
+import { createCscSigner } from 'node-csc/pades';
 
 const csc = new CscClient({
     baseUrl: 'https://rssp.example.com/csc/v2',
@@ -41,12 +75,13 @@ const signedPdf = await signPdf(readFileSync('document.pdf'), {
 writeFileSync('document-signed.pdf', signedPdf);
 ```
 
-## Quick Start 2: Stateless Two-Step SCAL2 & Batch Signing (`prepareCscBatch` / `finalizeCscBatch`)
+## Quick Start 3: Stateless Two-Step SCAL2 & Multi-PDF Batch Signing (`node-csc/pades`)
 
 Sign **1 or N PDFs with a single OTP / OAuth2 SCAL2 authorization** across HTTP requests or microservices:
 
 ```ts
-import { CscClient, prepareCscBatch, finalizeCscBatch } from '@node-pades/csc';
+import { CscClient } from 'node-csc';
+import { prepareCscBatch, finalizeCscBatch } from 'node-csc/pades';
 
 const csc = new CscClient({
     baseUrl: 'https://rssp.example.com/csc/v2',
@@ -62,7 +97,6 @@ const { preparedPdfs, state, authorizeRequest } = await prepareCscBatch(
     { client: csc, credentialID: 'cred-12345' },
 );
 
-// Trigger OTP delivery (if explicit OTP mode) and persist `preparedPdfs` + `JSON.stringify(state)`
 await csc.credentialsSendOTP({ credentialID: 'cred-12345' });
 
 // Phase 2 (POST /sign/finalize — after user submits PIN + OTP)
@@ -82,10 +116,11 @@ const signedPdfs = await finalizeCscBatch(preparedPdfs, state, {
 
 ## Features
 
-- **Zero runtime dependencies** (uses native Node.js 20+ `fetch`)
-- **Full CSC API v2.0 / v2.2 client**: `info`, `credentials/list`, `credentials/info`, `credentials/sendOTP`, `credentials/authorize`, `signatures/signHash`
+- **Zero runtime dependencies** (uses native Node.js 20+ `fetch` & `node:crypto` `X509Certificate`)
+- **Full CSC API v2.0 / v2.2 client** (`info`, `credentials/list`, `credentials/info`, `credentials/sendOTP`, `credentials/authorize`, `signatures/signHash` using normative v2 `hashes`)
+- **Optional `node-csc/pades` bridge**: `createCscSigner`, `prepareCscBatch`, `finalizeCscBatch` with pre-`signHash` SHA-256 & SignedAttributes integrity verification and `precomputedSignatures` retry recovery
 - **Modern algorithms**: RSA PKCS#1 v1.5, RSA-PSS (with `signAlgoParams`), ECDSA (DER or IEEE P1363), Ed25519, Ed448
-- **Hardened HTTP transport**: HTTPS-only by default, redirect blocking, timeout via `AbortController`, bounded response size, and typed `CscError` (`cscError`, `httpStatus`, `retryable`)
+- **Hardened HTTP transport**: HTTPS-only by default, redirect blocking, CRLF-safe Bearer token validation, timeout covering full body streaming, bounded response size, and typed `CscError`
 
 ## License
 
