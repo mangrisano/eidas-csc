@@ -195,8 +195,8 @@ function createMockCscFetch(pki: TestCerts): typeof fetch {
         }
 
         if (path === 'credentials/authorize') {
-            if (body.OTP && body.OTP !== '123456') {
-                return jsonResp({ error: 'invalid_otp', error_description: 'Wrong OTP code' }, 400);
+            if (body.OTP !== '123456') {
+                return jsonResp({ error: 'invalid_otp', error_description: 'Wrong or missing OTP code' }, 400);
             }
             const sad = `SAD-${++sadCounter}`;
             validSads.set(sad, { credentialID: body.credentialID, hashes: body.hashes ?? [] });
@@ -542,5 +542,102 @@ describe('eidas-csc', () => {
         });
         const signedViaCredToken = await signPdf(pdf, { signer: credTokenSigner, level: 'B-B' });
         expect(verifyPdf(signedViaCredToken, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        // finalizeCscBatch with useCredentialToken: true (no SAD)
+        const credBatch = await prepareCscBatch([pdf], { client: credScopedClient, credentialID: 'cred-limit-1' });
+        const credBatchSigned = await finalizeCscBatch(credBatch.preparedPdfs, credBatch.state, {
+            client: credScopedClient,
+            useCredentialToken: true,
+            level: 'B-B',
+        });
+        expect(verifyPdf(credBatchSigned[0]!, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        // Self-consistent state tampering (arbitrary signedAttrsSetDer + matching hashesBase64) MUST fail BEFORE signHash
+        const { createHash } = await import('node:crypto');
+        const fakeAttrs = Buffer.from('arbitrary-attacker-payload');
+        const fakeHashB64 = createHash('sha256').update(fakeAttrs).digest('base64');
+        let oracleCalled = false;
+        const oracleState = {
+            ...credBatch.state,
+            hashesBase64: [fakeHashB64],
+            items: [{ ...credBatch.state.items[0]!, signedAttrsSetDerBase64: fakeAttrs.toString('base64') }],
+        };
+        await expect(
+            finalizeCscBatch(credBatch.preparedPdfs, oracleState, {
+                client: {
+                    async signaturesSignHash() {
+                        oracleCalled = true;
+                        throw new Error('must not be called');
+                    },
+                },
+                useCredentialToken: true,
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_BATCH_MISMATCH');
+        expect(oracleCalled).toBe(false);
+
+        // Malformed base64 signature from RSSP MUST throw CSC_INVALID_RESPONSE
+        await expect(
+            finalizeCscBatch(credBatch.preparedPdfs, credBatch.state, {
+                precomputedSignatures: ['not-valid-base64!!@@'],
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_INVALID_RESPONSE');
+
+        // Wrong PKCE code_verifier MUST fail with CSC_API_ERROR (invalid_grant)
+        await expect(
+            exchangeOAuth2Code({
+                tokenUrl: 'https://qtsp.example.eu/oauth2/token',
+                clientId: 'my-saas-app',
+                code: 'auth-code-xyz',
+                redirectUri: 'https://app.example.eu/cb',
+                codeVerifier: 'wrong-verifier',
+                fetchFn: pubMockFetch,
+            }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.cscError === 'invalid_grant');
+
+        // Pre-flight revoked certificate MUST fail fast before calling authorize
+        const revokedMock = createPublicMockFetch({
+            credentials: [
+                {
+                    credentialID: 'cred-revoked',
+                    certificate: pki.rsaCertPem,
+                    privateKeyPem: pki.rsaKeyPem,
+                    certStatus: 'revoked',
+                },
+            ],
+        });
+        const revokedClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            accessToken: 'mock-access-token',
+            fetchFn: revokedMock,
+        });
+        await expect(
+            prepareCscBatch([pdf], { client: revokedClient, credentialID: 'cred-revoked' }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_CONFIGURATION_ERROR');
+
+        // Transport hardening: timeout -> CSC_TIMEOUT (retryable) and oversized body -> CSC_INVALID_RESPONSE
+        const timeoutClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            timeoutMs: 25,
+            fetchFn: ((_u: string | URL | Request, init?: RequestInit) =>
+                new Promise((_res, rej) => {
+                    init?.signal?.addEventListener('abort', () => {
+                        const err = new Error('aborted');
+                        err.name = 'AbortError';
+                        rej(err);
+                    });
+                })) as typeof fetch,
+        });
+        await expect(timeoutClient.info()).rejects.toSatisfy(
+            (e: unknown) => e instanceof CscError && e.code === 'CSC_TIMEOUT' && e.retryable === true,
+        );
+
+        const smallLimitClient = new CscClient({
+            baseUrl: 'https://qtsp.example.eu/csc/v2',
+            maxResponseBytes: 16,
+            fetchFn: pubMockFetch,
+        });
+        await expect(smallLimitClient.info()).rejects.toSatisfy(
+            (e: unknown) => e instanceof CscError && e.code === 'CSC_INVALID_RESPONSE',
+        );
     });
 });

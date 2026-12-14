@@ -14,6 +14,63 @@ export interface CscHttpTransportOptions {
     fetchFn?: typeof fetch;
 }
 
+export function assertHttpsUrl(rawUrl: string, label: string, allowInsecureHttp = false): URL {
+    let parsed: URL;
+    try {
+        parsed = new URL(rawUrl);
+    } catch (err) {
+        throw new CscError(`Invalid ${label}: "${rawUrl}"`, {
+            code: 'CSC_CONFIGURATION_ERROR',
+            cause: err,
+        });
+    }
+    if (parsed.protocol !== 'https:' && !(allowInsecureHttp && parsed.protocol === 'http:')) {
+        throw new CscError(
+            `${label} must use https:// (got "${parsed.protocol}"). Pass allowInsecureHttp: true only for local testing.`,
+            { code: 'CSC_CONFIGURATION_ERROR' },
+        );
+    }
+    return parsed;
+}
+
+export async function fetchWithBoundedBody(
+    url: string,
+    init: Omit<RequestInit, 'redirect' | 'signal'>,
+    options: {
+        timeoutMs: number;
+        maxResponseBytes: number;
+        fetchFn: typeof fetch;
+        label: string;
+    },
+): Promise<{ response: Response; rawBytes: Buffer }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+    try {
+        const response = await options.fetchFn(url, {
+            ...init,
+            redirect: 'error',
+            signal: controller.signal,
+        });
+        const rawBytes = await readBoundedBody(response, options.maxResponseBytes);
+        return { response, rawBytes };
+    } catch (err) {
+        if (err instanceof CscError) throw err;
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        throw new CscError(
+            isAbort
+                ? `${options.label} timed out after ${options.timeoutMs}ms`
+                : `${options.label} network error: ${err instanceof Error ? err.message : String(err)}`,
+            {
+                code: isAbort ? 'CSC_TIMEOUT' : 'CSC_HTTP_ERROR',
+                retryable: true,
+                cause: err,
+            },
+        );
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 /**
  * Hardened JSON-over-HTTPS transport for CSC API v2 endpoints.
  * Enforces HTTPS by default, disables redirects, enforces response byte limits,
@@ -28,21 +85,7 @@ export class CscHttpTransport {
     private readonly fetchFn: typeof fetch;
 
     constructor(options: CscHttpTransportOptions) {
-        let parsed: URL;
-        try {
-            parsed = new URL(options.baseUrl);
-        } catch (err) {
-            throw new CscError(`Invalid CSC baseUrl: "${options.baseUrl}"`, {
-                code: 'CSC_CONFIGURATION_ERROR',
-                cause: err,
-            });
-        }
-        if (parsed.protocol !== 'https:' && !(options.allowInsecureHttp && parsed.protocol === 'http:')) {
-            throw new CscError(
-                `CSC baseUrl must use https:// (got "${parsed.protocol}"). Pass allowInsecureHttp: true only for local testing.`,
-                { code: 'CSC_CONFIGURATION_ERROR' },
-            );
-        }
+        assertHttpsUrl(options.baseUrl, 'CSC baseUrl', options.allowInsecureHttp);
         this.baseUrl = options.baseUrl.replace(/\/+$/, '');
         this.accessToken = options.accessToken;
         this.extraHeaders = { ...(options.headers ?? {}) };
@@ -85,37 +128,20 @@ export class CscHttpTransport {
             });
         }
 
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
-        let response: Response;
-        let rawBytes: Buffer;
-        try {
-            response = await this.fetchFn(url, {
+        const { response, rawBytes } = await fetchWithBoundedBody(
+            url,
+            {
                 method: 'POST',
                 headers,
                 body: JSON.stringify(body ?? {}),
-                redirect: 'error',
-                signal: controller.signal,
-            });
-            // Keep timer active through body streaming to prevent slow-body DoS
-            rawBytes = await readBoundedBody(response, this.maxResponseBytes);
-        } catch (err) {
-            if (err instanceof CscError) throw err;
-            const isAbort = err instanceof Error && err.name === 'AbortError';
-            throw new CscError(
-                isAbort
-                    ? `CSC request to "${endpoint}" timed out after ${this.timeoutMs}ms`
-                    : `CSC network error calling "${endpoint}": ${err instanceof Error ? err.message : String(err)}`,
-                {
-                    code: isAbort ? 'CSC_TIMEOUT' : 'CSC_HTTP_ERROR',
-                    retryable: true,
-                    cause: err,
-                },
-            );
-        } finally {
-            clearTimeout(timer);
-        }
+            },
+            {
+                timeoutMs: this.timeoutMs,
+                maxResponseBytes: this.maxResponseBytes,
+                fetchFn: this.fetchFn,
+                label: `CSC request to "${endpoint}"`,
+            },
+        );
 
         const text = rawBytes.toString('utf8').trim();
 

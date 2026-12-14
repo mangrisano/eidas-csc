@@ -99,6 +99,9 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
                 });
             }
             if (grant === 'refresh_token') {
+                if (form.get('refresh_token') !== 'mock-refresh-token') {
+                    return jsonResp({ error: 'invalid_grant', error_description: 'Invalid refresh_token' }, 400);
+                }
                 return jsonResp({
                     access_token: expectedToken,
                     token_type: 'Bearer',
@@ -110,8 +113,7 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
         }
 
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-        const headersObj = (init?.headers ?? {}) as Record<string, string>;
-        const authHeader = headersObj['Authorization'] ?? headersObj['authorization'];
+        const authHeader = new Headers(init?.headers).get('authorization');
 
         if (path === 'info') {
             return jsonResp({
@@ -155,7 +157,9 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
                     ? ['1.3.101.112']
                     : keyType === 'ed448'
                         ? ['1.3.101.113']
-                        : ['1.2.840.113549.1.1.11', '1.2.840.113549.1.1.12', '1.2.840.113549.1.1.13'];
+                        : keyType === 'ec'
+                            ? ['1.2.840.10045.4.3.2', '1.2.840.10045.4.3.3', '1.2.840.10045.4.3.4']
+                            : ['1.2.840.113549.1.1.11', '1.2.840.113549.1.1.12', '1.2.840.113549.1.1.13'];
             const info: CscCredentialsInfoResponse = {
                 credentialID: cred.credentialID,
                 key: {
@@ -210,6 +214,20 @@ export function createMockCscFetch(options: MockCscFetchOptions): typeof fetch {
             const isCredScopedBearer =
                 options.credentialAccessToken !== undefined &&
                 authHeader === `Bearer ${options.credentialAccessToken}`;
+
+            const SUPPORTED_MOCK_ALGOS = new Set([
+                '1.2.840.113549.1.1.11',
+                '1.2.840.113549.1.1.12',
+                '1.2.840.113549.1.1.13',
+                '1.3.101.112',
+                '1.3.101.113',
+            ]);
+            if (!SUPPORTED_MOCK_ALGOS.has(signAlgo)) {
+                return jsonResp(
+                    { error: 'invalid_request', error_description: `Unsupported signAlgo: ${signAlgo}` },
+                    400,
+                );
+            }
 
             if (!isCredScopedBearer) {
                 const entry = sad ? activeSads.get(sad) : undefined;

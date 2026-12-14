@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { CscError } from './errors.js';
+import { assertHttpsUrl, fetchWithBoundedBody } from './http.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1 * 1024 * 1024; // 1 MiB
@@ -81,25 +82,6 @@ export interface OAuth2TokenResponse {
     sad?: string;
 }
 
-function assertSafeOAuthUrl(rawUrl: string, label: string, allowInsecureHttp = false): URL {
-    let parsed: URL;
-    try {
-        parsed = new URL(rawUrl);
-    } catch (err) {
-        throw new CscError(`Invalid ${label}: "${rawUrl}"`, {
-            code: 'CSC_CONFIGURATION_ERROR',
-            cause: err,
-        });
-    }
-    if (parsed.protocol !== 'https:' && !(allowInsecureHttp && parsed.protocol === 'http:')) {
-        throw new CscError(
-            `${label} must use https:// (got "${parsed.protocol}"). Pass allowInsecureHttp: true only for local testing.`,
-            { code: 'CSC_CONFIGURATION_ERROR' },
-        );
-    }
-    return parsed;
-}
-
 function toBase64Url(base64OrBuf: string | Buffer): string {
     const buf = Buffer.isBuffer(base64OrBuf) ? base64OrBuf : Buffer.from(base64OrBuf, 'base64');
     return buf.toString('base64url');
@@ -135,7 +117,7 @@ export function buildOAuth2AuthorizeUrl(options: BuildOAuth2AuthorizeUrlOptions)
             code: 'CSC_CONFIGURATION_ERROR',
         });
     }
-    const url = assertSafeOAuthUrl(options.authorizeUrl, 'authorizeUrl', options.allowInsecureHttp);
+    const url = assertHttpsUrl(options.authorizeUrl, 'authorizeUrl', options.allowInsecureHttp);
 
     if (options.scope === 'credential') {
         if (!options.credentialID) {
@@ -193,74 +175,28 @@ async function postFormToken(
         fetchFn?: typeof fetch;
     },
 ): Promise<OAuth2TokenResponse> {
-    assertSafeOAuthUrl(tokenUrl, 'tokenUrl', options.allowInsecureHttp);
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const maxBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-    const fetchFn = options.fetchFn ?? fetch;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    let response: Response;
-    let rawBytes: Buffer;
-    try {
-        response = await fetchFn(tokenUrl, {
+    assertHttpsUrl(tokenUrl, 'tokenUrl', options.allowInsecureHttp);
+    const { response, rawBytes } = await fetchWithBoundedBody(
+        tokenUrl,
+        {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
                 Accept: 'application/json',
             },
             body: params.toString(),
-            redirect: 'error',
-            signal: controller.signal,
-        });
-        if (!response.body) {
-            rawBytes = Buffer.alloc(0);
-        } else {
-            const reader = response.body.getReader();
-            const chunks: Uint8Array[] = [];
-            let total = 0;
-            try {
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (value) {
-                        total += value.byteLength;
-                        if (total > maxBytes) {
-                            await reader.cancel();
-                            throw new CscError(
-                                `OAuth2 token response exceeded maxResponseBytes (${maxBytes} bytes)`,
-                                { code: 'CSC_INVALID_RESPONSE', httpStatus: response.status },
-                            );
-                        }
-                        chunks.push(value);
-                    }
-                }
-            } finally {
-                reader.releaseLock();
-            }
-            rawBytes = Buffer.concat(chunks);
-        }
-    } catch (err) {
-        if (err instanceof CscError) throw err;
-        const isAbort = err instanceof Error && err.name === 'AbortError';
-        throw new CscError(
-            isAbort
-                ? `OAuth2 token request timed out after ${timeoutMs}ms`
-                : `OAuth2 token network error: ${err instanceof Error ? err.message : String(err)}`,
-            {
-                code: isAbort ? 'CSC_TIMEOUT' : 'CSC_HTTP_ERROR',
-                retryable: true,
-                cause: err,
-            },
-        );
-    } finally {
-        clearTimeout(timer);
-    }
+        },
+        {
+            timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            maxResponseBytes: options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+            fetchFn: options.fetchFn ?? fetch,
+            label: 'OAuth2 token request',
+        },
+    );
 
-    let json: Record<string, unknown>;
+    let parsedJson: unknown;
     try {
-        json = JSON.parse(rawBytes.toString('utf8')) as Record<string, unknown>;
+        parsedJson = JSON.parse(rawBytes.toString('utf8'));
     } catch (err) {
         throw new CscError(`OAuth2 token endpoint returned invalid JSON (HTTP ${response.status})`, {
             code: response.ok ? 'CSC_INVALID_RESPONSE' : 'CSC_HTTP_ERROR',
@@ -269,6 +205,14 @@ async function postFormToken(
             cause: err,
         });
     }
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+        throw new CscError(`OAuth2 token endpoint returned non-object JSON (HTTP ${response.status})`, {
+            code: response.ok ? 'CSC_INVALID_RESPONSE' : 'CSC_HTTP_ERROR',
+            httpStatus: response.status,
+            retryable: response.status >= 500 || response.status === 429,
+        });
+    }
+    const json = parsedJson as Record<string, unknown>;
 
     if (!response.ok) {
         const cscError = typeof json['error'] === 'string' ? json['error'] : undefined;
