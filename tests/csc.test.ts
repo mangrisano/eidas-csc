@@ -1,0 +1,366 @@
+import { execFileSync } from 'node:child_process';
+import { constants as cryptoConstants, privateEncrypt, sign as cryptoSign } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { signPdf, verifyPdf } from 'node-pades';
+import {
+    CscClient,
+    CscError,
+    createCscSigner,
+    finalizeCscBatch,
+    prepareCscBatch,
+} from '../src/index.js';
+
+interface TestCerts {
+    dir: string;
+    rootCertPem: string;
+    rootCertB64: string;
+    rsaCertPem: string;
+    rsaCertB64: string;
+    rsaKeyPem: string;
+    ecCertPem: string;
+    ecCertB64: string;
+    ecKeyPem: string;
+    edCertPem: string;
+    edCertB64: string;
+    edKeyPem: string;
+}
+
+function createMinimalPdf(label = 'Hello CSC v2!'): Buffer {
+    const objects = [
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+        `4 0 obj\n<< /Length ${label.length + 33} >>\nstream\nBT /F1 16 Tf 50 750 Td (${label}) Tj ET\nendstream\nendobj\n`,
+        '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    ];
+    let pdf = '%PDF-1.7\n';
+    const offsets: number[] = [0];
+    for (const obj of objects) {
+        offsets.push(Buffer.byteLength(pdf, 'latin1'));
+        pdf += obj;
+    }
+    const xrefOffset = Buffer.byteLength(pdf, 'latin1');
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objects.length; i++) {
+        pdf += `${String(offsets[i]!).padStart(10, '0')} 00000 n \n`;
+    }
+    pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    return Buffer.from(pdf, 'latin1');
+}
+
+function pemToBase64Der(pem: string): string {
+    return pem.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+}
+
+function createTestPki(): TestCerts {
+    const dir = mkdtempSync(join(tmpdir(), 'node-pades-csc-'));
+    const p = (f: string) => join(dir, f);
+    const ssl = (args: string[]) => execFileSync('openssl', args, { stdio: 'pipe' });
+
+    writeFileSync(
+        p('ca.cnf'),
+        `[v3_ca]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+[v3_signer]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature, nonRepudiation
+subjectKeyIdentifier = hash
+`,
+    );
+
+    ssl(['genrsa', '-out', p('root.key'), '2048']);
+    ssl([
+        'req', '-x509', '-new', '-key', p('root.key'), '-sha256', '-days', '365',
+        '-subj', '/CN=CSC Test Root CA', '-extensions', 'v3_ca', '-config', p('ca.cnf'), '-out', p('root.crt'),
+    ]);
+
+    const issue = (name: string, genArgs: string[], cn: string) => {
+        ssl(genArgs);
+        ssl(['req', '-new', '-key', p(`${name}.key`), '-subj', `/CN=${cn}`, '-out', p(`${name}.csr`)]);
+        ssl([
+            'x509', '-req', '-in', p(`${name}.csr`), '-CA', p('root.crt'), '-CAkey', p('root.key'),
+            '-CAcreateserial', '-days', '365', '-extfile', p('ca.cnf'), '-extensions', 'v3_signer', '-out', p(`${name}.crt`),
+        ]);
+    };
+
+    issue('rsa', ['genrsa', '-out', p('rsa.key'), '2048'], 'CSC RSA Signer');
+    issue('ec', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', p('ec.key')], 'CSC ECDSA Signer');
+    issue('ed', ['genpkey', '-algorithm', 'ED25519', '-out', p('ed.key')], 'CSC Ed25519 Signer');
+
+    const rootCertPem = readFileSync(p('root.crt'), 'utf8');
+    const rsaCertPem = readFileSync(p('rsa.crt'), 'utf8');
+    const ecCertPem = readFileSync(p('ec.crt'), 'utf8');
+    const edCertPem = readFileSync(p('ed.crt'), 'utf8');
+
+    return {
+        dir,
+        rootCertPem,
+        rootCertB64: pemToBase64Der(rootCertPem),
+        rsaCertPem,
+        rsaCertB64: pemToBase64Der(rsaCertPem),
+        rsaKeyPem: readFileSync(p('rsa.key'), 'utf8'),
+        ecCertPem,
+        ecCertB64: pemToBase64Der(ecCertPem),
+        ecKeyPem: readFileSync(p('ec.key'), 'utf8'),
+        edCertPem,
+        edCertB64: pemToBase64Der(edCertPem),
+        edKeyPem: readFileSync(p('ed.key'), 'utf8'),
+    };
+}
+
+/**
+ * In-memory mock CSC API v2 RSSP (Remote Signing Service Provider) enforcing SCAL2 hash binding.
+ */
+function createMockCscFetch(pki: TestCerts): typeof fetch {
+    const validSads = new Map<string, { credentialID: string; hashes: string[] }>();
+    let sadCounter = 0;
+
+    const creds: Record<string, { certB64: string; keyPem: string; algos: string[]; len: number }> = {
+        'cred-rsa': {
+            certB64: pki.rsaCertB64,
+            keyPem: pki.rsaKeyPem,
+            algos: ['1.2.840.113549.1.1.11', '1.2.840.113549.1.1.10'],
+            len: 2048,
+        },
+        'cred-ec': {
+            certB64: pki.ecCertB64,
+            keyPem: pki.ecKeyPem,
+            algos: ['1.2.840.10045.4.3.2'],
+            len: 256,
+        },
+        'cred-ed': {
+            certB64: pki.edCertB64,
+            keyPem: pki.edKeyPem,
+            algos: ['1.3.101.112'],
+            len: 256,
+        },
+    };
+
+    const jsonResp = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+        });
+
+    // DigestInfo prefix for SHA-256 (RFC 8017 §9.2)
+    const SHA256_DIGEST_INFO_PREFIX = Buffer.from('3031300d060960864801650304020105000420', 'hex');
+
+    return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+        const path = url.pathname.replace(/^\/csc\/v2\//, '');
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
+
+        if (path === 'info') {
+            return jsonResp({
+                specs: '2.0.0.2',
+                name: 'Mock QTSP',
+                region: 'IT',
+                lang: 'en-US',
+                authType: ['oauth2code'],
+                methods: [
+                    'info',
+                    'credentials/list',
+                    'credentials/info',
+                    'credentials/sendOTP',
+                    'credentials/authorize',
+                    'signatures/signHash',
+                ],
+            });
+        }
+
+        if (auth !== 'Bearer valid-token') {
+            return jsonResp({ error: 'unauthorized_client', error_description: 'Invalid Bearer token' }, 401);
+        }
+
+        if (path === 'credentials/list') {
+            return jsonResp({ credentialIDs: Object.keys(creds) });
+        }
+
+        if (path === 'credentials/info') {
+            const c = creds[body.credentialID];
+            if (!c) return jsonResp({ error: 'invalid_request', error_description: 'Unknown credentialID' }, 400);
+            return jsonResp({
+                credentialID: body.credentialID,
+                key: { status: 'enabled', algo: c.algos, len: c.len },
+                cert: { status: 'valid', certificates: [c.certB64, pki.rootCertB64] },
+                SCAL: '2',
+                multisign: 10,
+            });
+        }
+
+        if (path === 'credentials/sendOTP') {
+            return new Response(null, { status: 204 });
+        }
+
+        if (path === 'credentials/authorize') {
+            if (body.OTP && body.OTP !== '123456') {
+                return jsonResp({ error: 'invalid_otp', error_description: 'Wrong OTP code' }, 400);
+            }
+            const sad = `SAD-${++sadCounter}`;
+            validSads.set(sad, { credentialID: body.credentialID, hashes: body.hash ?? [] });
+            return jsonResp({ SAD: sad, expiresIn: 300 });
+        }
+
+        if (path === 'signatures/signHash') {
+            const sadEntry = validSads.get(body.SAD);
+            if (
+                !sadEntry ||
+                sadEntry.credentialID !== body.credentialID ||
+                JSON.stringify(sadEntry.hashes) !== JSON.stringify(body.hash)
+            ) {
+                return jsonResp({ error: 'invalid_sad', error_description: 'SAD does not match hashes' }, 400);
+            }
+            validSads.delete(body.SAD);
+            const c = creds[body.credentialID]!;
+            const sigs: string[] = (body.hash as string[]).map((hB64) => {
+                const payload = Buffer.from(hB64, 'base64');
+                if (body.signAlgo === '1.2.840.113549.1.1.11') {
+                    // RSA PKCS#1 v1.5 over pre-hashed SHA-256 DigestInfo
+                    const sig = privateEncrypt(
+                        { key: c.keyPem, padding: cryptoConstants.RSA_PKCS1_PADDING },
+                        Buffer.concat([SHA256_DIGEST_INFO_PREFIX, payload]),
+                    );
+                    return sig.toString('base64');
+                }
+                if (body.signAlgo === '1.3.101.112') {
+                    // PureEdDSA Ed25519 signs raw SignedAttributes directly
+                    return cryptoSign(null, payload, c.keyPem).toString('base64');
+                }
+                if (body.signAlgo === '1.2.840.10045.4.3.2') {
+                    // ECDSA P-256 over pre-hash — return IEEE P1363 raw (64 bytes) like Azure/QTSPs
+                    // Use Node's createSign? No, payload is already SHA-256 digest — sign via key with dsaEncoding:'ieee-p1363'
+                    // Note: Node cryptoSign requires unhashed data; we sign with a helper only for ECDSA in real tests?
+                    // Actually for testing raw pre-hash ECDSA we can sign via OpenSSL pkeyutl -sign -pkeyopt digest:sha256!
+                    const tmpIn = join(pki.dir, 'ec-hash.bin');
+                    const tmpOut = join(pki.dir, 'ec-sig.der');
+                    writeFileSync(tmpIn, payload);
+                    execFileSync('openssl', [
+                        'pkeyutl', '-sign', '-in', tmpIn, '-inkey', join(pki.dir, 'ec.key'), '-out', tmpOut,
+                    ]);
+                    return readFileSync(tmpOut).toString('base64');
+                }
+                throw new Error(`Mock RSSP unsupported signAlgo ${body.signAlgo}`);
+            });
+            return jsonResp({ signatures: sigs });
+        }
+
+        return jsonResp({ error: 'not_found' }, 404);
+    }) as typeof fetch;
+}
+
+describe('@node-pades/csc', () => {
+    let pki: TestCerts;
+    let mockFetch: typeof fetch;
+    let client: CscClient;
+
+    beforeAll(() => {
+        pki = createTestPki();
+        mockFetch = createMockCscFetch(pki);
+        client = new CscClient({
+            baseUrl: 'https://mock-qtsp.example.com/csc/v2',
+            accessToken: async () => 'valid-token',
+            fetchFn: mockFetch,
+        });
+    });
+
+    afterAll(() => {
+        rmSync(pki.dir, { recursive: true, force: true });
+    });
+
+    it('discovers RSSP info, lists credentials, sends OTP, and enforces HTTPS & typed CscError', async () => {
+        expect(() => new CscClient({ baseUrl: 'http://insecure.example.com/csc/v2' })).toThrow(CscError);
+
+        const info = await client.info();
+        expect(info.specs).toBe('2.0.0.2');
+        expect(info.methods).toContain('signatures/signHash');
+
+        const list = await client.credentialsList();
+        expect(list.credentialIDs).toEqual(['cred-rsa', 'cred-ec', 'cred-ed']);
+
+        await expect(client.credentialsSendOTP({ credentialID: 'cred-rsa' })).resolves.toBeUndefined();
+
+        await expect(
+            client.credentialsAuthorize({
+                credentialID: 'cred-rsa',
+                numSignatures: 1,
+                hash: [Buffer.alloc(32).toString('base64')],
+                hashAlgorithmOID: '2.16.840.1.101.3.4.2.1',
+                OTP: '000000',
+            }),
+        ).rejects.toSatisfy(
+            (e: unknown) => e instanceof CscError && e.code === 'CSC_API_ERROR' && e.cscError === 'invalid_otp',
+        );
+    });
+
+    it('signs and verifies PDFs end-to-end with createCscSigner (RSA, ECDSA, and Ed25519)', async () => {
+        const pdf = createMinimalPdf('Single-call CSC');
+
+        // 1. RSA PKCS#1 v1.5
+        const rsaSigner = createCscSigner({ client, credentialID: 'cred-rsa', otp: '123456' });
+        const rsaPdf = await signPdf(pdf, { signer: rsaSigner, level: 'B-B' });
+        const rsaRes = verifyPdf(rsaPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(rsaRes.valid).toBe(true);
+        expect(rsaRes.status).toBe('TOTAL_PASSED');
+
+        // 2. ECDSA P-256
+        const ecSigner = createCscSigner({ client, credentialID: 'cred-ec', otp: '123456' });
+        const ecPdf = await signPdf(pdf, { signer: ecSigner, level: 'B-B' });
+        expect(verifyPdf(ecPdf, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        // 3. Ed25519 (PureEdDSA — sends SignedAttributes directly)
+        const edSigner = createCscSigner({ client, credentialID: 'cred-ed', otp: '123456' });
+        const edPdf = await signPdf(pdf, { signer: edSigner, level: 'B-B' });
+        expect(verifyPdf(edPdf, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+    });
+
+    it('signs a multi-document batch with a single SCAL2 OTP/SAD across JSON state serialization', async () => {
+        const pdf1 = createMinimalPdf('Contract #1');
+        const pdf2 = createMinimalPdf('Annex #2');
+
+        // Phase 1: prepare batch
+        const { preparedPdfs, state, authorizeRequest } = await prepareCscBatch(
+            [
+                { pdf: pdf1, options: { reason: 'Contract approval' } },
+                { pdf: pdf2, options: { reason: 'Annex approval' } },
+            ],
+            { client, credentialID: 'cred-rsa' },
+        );
+
+        expect(authorizeRequest.numSignatures).toBe(2);
+        expect(authorizeRequest.hash).toHaveLength(2);
+
+        // Simulate persisting state in Redis / SQL
+        const restoredState = JSON.parse(JSON.stringify(state));
+
+        // Phase 2: authorize once with SCAL2 OTP -> single SAD -> sign both PDFs
+        const { SAD } = await client.credentialsAuthorize({
+            ...authorizeRequest,
+            OTP: '123456',
+        });
+
+        const signedPdfs = await finalizeCscBatch(preparedPdfs, restoredState, {
+            client,
+            sad: SAD,
+            level: 'B-B',
+        });
+
+        expect(signedPdfs).toHaveLength(2);
+        for (const signed of signedPdfs) {
+            const res = verifyPdf(signed, { trustedCertificates: [pki.rootCertPem] });
+            expect(res.valid).toBe(true);
+            expect(res.status).toBe('TOTAL_PASSED');
+        }
+
+        // Negative test: mismatched PDF count throws CSC_BATCH_MISMATCH
+        await expect(
+            finalizeCscBatch([preparedPdfs[0]!], restoredState, { client, sad: 'SAD-X' }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof CscError && e.code === 'CSC_BATCH_MISMATCH');
+    });
+});

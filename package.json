@@ -1,0 +1,65 @@
+{
+    "name": "@node-pades/csc",
+    "version": "0.1.0",
+    "description": "Zero-dependency CSC API v2 (Cloud Signature Consortium) client and PAdES remote signing adapter for node-pades (SCAL2, QES/QSeal, OTP/OAuth2, multi-document batch signing).",
+    "type": "module",
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./dist/index.d.ts",
+                "default": "./dist/index.js"
+            },
+            "require": {
+                "types": "./dist/index.d.cts",
+                "default": "./dist/index.cjs"
+            }
+        }
+    },
+    "files": [
+        "dist",
+        "README.md",
+        "LICENSE"
+    ],
+    "engines": {
+        "node": ">=20.0.0"
+    },
+    "scripts": {
+        "build": "tsup",
+        "typecheck": "tsc --noEmit",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    },
+    "keywords": [
+        "pades",
+        "csc",
+        "cloud-signature-consortium",
+        "eidas",
+        "qes",
+        "qseal",
+        "qtsp",
+        "remote-signing",
+        "scal2",
+        "pdf",
+        "signature"
+    ],
+    "author": "Michele Angrisano <michele.angrisano@gmail.com>",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/mangrisano/node-pades-csc.git"
+    },
+    "peerDependencies": {
+        "node-pades": ">=0.6.0"
+    },
+    "devDependencies": {
+        "@types/node": "^22.0.0",
+        "node-pades": "^0.6.0",
+        "tsup": "^8.4.0",
+        "typescript": "^5.8.0",
+        "vitest": "^3.1.0"
+    }
+}
