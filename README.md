@@ -1,6 +1,6 @@
-# node-csc
+# eidas-csc
 
-Zero-dependency **CSC API v2** (Cloud Signature Consortium v2.0 / v2.2) client for Node.js, with an optional **`node-csc/pades`** remote signing adapter for [`node-pades`](https://www.npmjs.com/package/node-pades).
+Zero-dependency **CSC API v2** (Cloud Signature Consortium v2.0 / v2.2) client for Node.js, with an optional **`eidas-csc/pades`** remote signing adapter for [`node-pades`](https://www.npmjs.com/package/node-pades).
 
 Works standalone for **any** remote signature format (**PAdES**, **CAdES**, **XAdES**, **JAdES**) with European QTSPs (SCAL2, QES / QSeal, OTP/push, OAuth2, and multi-document batch signing with a single SAD).
 
@@ -8,10 +8,10 @@ Works standalone for **any** remote signature format (**PAdES**, **CAdES**, **XA
 
 ```bash
 # Standalone CSC API v2 client (zero dependencies)
-npm install node-csc
+npm install eidas-csc
 
-# With optional PAdES PDF remote signing bridge (node-csc/pades)
-npm install node-csc node-pades
+# With optional PAdES PDF remote signing bridge (eidas-csc/pades)
+npm install eidas-csc node-pades
 ```
 
 Requires Node.js `>= 20.0.0`.
@@ -19,7 +19,7 @@ Requires Node.js `>= 20.0.0`.
 ## Quick Start 1: Standalone CSC API v2 Client (CAdES / XAdES / JAdES / any hash)
 
 ```ts
-import { CscClient } from 'node-csc';
+import { CscClient } from 'eidas-csc';
 
 const csc = new CscClient({
     baseUrl: 'https://rssp.example.com/csc/v2',
@@ -47,13 +47,13 @@ const { signatures } = await csc.signaturesSignHash({
 });
 ```
 
-## Quick Start 2: Single-Call PAdES Signing (`node-csc/pades`)
+## Quick Start 2: Single-Call PAdES Signing (`eidas-csc/pades`)
 
 ```ts
 import { readFileSync, writeFileSync } from 'node:fs';
 import { signPdf } from 'node-pades';
-import { CscClient } from 'node-csc';
-import { createCscSigner } from 'node-csc/pades';
+import { CscClient } from 'eidas-csc';
+import { createCscSigner } from 'eidas-csc/pades';
 
 const csc = new CscClient({
     baseUrl: 'https://rssp.example.com/csc/v2',
@@ -75,13 +75,13 @@ const signedPdf = await signPdf(readFileSync('document.pdf'), {
 writeFileSync('document-signed.pdf', signedPdf);
 ```
 
-## Quick Start 3: Stateless Two-Step SCAL2 & Multi-PDF Batch Signing (`node-csc/pades`)
+## Quick Start 3: Stateless Two-Step SCAL2 & Multi-PDF Batch Signing (`eidas-csc/pades`)
 
 Sign **1 or N PDFs with a single OTP / OAuth2 SCAL2 authorization** across HTTP requests or microservices:
 
 ```ts
-import { CscClient } from 'node-csc';
-import { prepareCscBatch, finalizeCscBatch } from 'node-csc/pades';
+import { CscClient } from 'eidas-csc';
+import { prepareCscBatch, finalizeCscBatch } from 'eidas-csc/pades';
 
 const csc = new CscClient({
     baseUrl: 'https://rssp.example.com/csc/v2',
@@ -118,7 +118,7 @@ const signedPdfs = await finalizeCscBatch(preparedPdfs, state, {
 
 - **Zero runtime dependencies** (uses native Node.js 20+ `fetch` & `node:crypto` `X509Certificate`)
 - **Full CSC API v2.0 / v2.2 client** (`info`, `credentials/list`, `credentials/info`, `credentials/sendOTP`, `credentials/authorize`, `signatures/signHash` using normative v2 `hashes`)
-- **Optional `node-csc/pades` bridge**: `createCscSigner`, `prepareCscBatch`, `finalizeCscBatch` with pre-`signHash` SHA-256 & SignedAttributes integrity verification and `precomputedSignatures` retry recovery
+- **Optional `eidas-csc/pades` bridge**: `createCscSigner`, `prepareCscBatch`, `finalizeCscBatch` with pre-`signHash` SHA-256 & SignedAttributes integrity verification and `precomputedSignatures` retry recovery
 - **Modern algorithms**: RSA PKCS#1 v1.5, RSA-PSS (with `signAlgoParams`), ECDSA (DER or IEEE P1363), Ed25519, Ed448
 - **Hardened HTTP transport**: HTTPS-only by default, redirect blocking, CRLF-safe Bearer token validation, timeout covering full body streaming, bounded response size, and typed `CscError`
 

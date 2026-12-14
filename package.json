@@ -1,6 +1,7 @@
 {
-    "name": "node-csc",
+    "name": "eidas-csc",
     "version": "0.1.0",
+    "private": true,
     "description": "Zero-dependency CSC API v2 (Cloud Signature Consortium) client for Node.js with optional node-pades remote signing adapter (SCAL2, QES/QSeal, OTP/OAuth2, multi-document batch signing).",
     "type": "module",
     "main": "./dist/index.cjs",

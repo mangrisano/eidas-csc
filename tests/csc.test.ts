@@ -250,7 +250,7 @@ function createMockCscFetch(pki: TestCerts): typeof fetch {
     }) as typeof fetch;
 }
 
-describe('node-csc', () => {
+describe('eidas-csc', () => {
     let pki: TestCerts;
     let mockFetch: typeof fetch;
     let client: CscClient;
